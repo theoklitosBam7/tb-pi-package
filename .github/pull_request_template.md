@@ -58,5 +58,4 @@
 - [ ] Version bump is correct
 - [ ] Changelog/release notes were reviewed
 - [ ] Generated package or lock files are included, if applicable
-- [ ] PR has the `ignore-for-release` label
 - [ ] No unrelated code changes are included
