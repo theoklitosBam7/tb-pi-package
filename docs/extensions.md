@@ -29,7 +29,7 @@ In TUI mode, each question replaces the input area below the transcript while op
 
 ## web_search and web_fetch
 
-`web_search` finds DuckDuckGo results; `web_fetch` reads public pages as text or Markdown. See [Web search and fetch](web-search.md) for examples, limits, pagination, and source-trust guidance.
+`web_search` finds results with the Exa Search API and needs `EXA_API_KEY`; `web_fetch` reads public pages as text or Markdown. See [Web search and fetch](web-search.md) for examples, limits, pagination, and source-trust guidance.
 
 ## list_agents
 

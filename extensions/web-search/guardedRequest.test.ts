@@ -25,6 +25,7 @@ const replies: {
   holdHeaders?: boolean;
 }[] = [];
 const opened: PassThrough[] = [];
+const sentBodies: unknown[] = [];
 function reply(
   status: number,
   headers: Record<string, string> = { "content-type": "text/plain" },
@@ -41,7 +42,8 @@ function transport() {
     ): ClientRequest => {
       let stream: PassThrough | undefined;
       const req = Object.assign(new EventEmitter(), {
-        end() {
+        end(body?: unknown) {
+          sentBodies.push(body);
           const next = replies.shift();
           if (!next) throw new Error("Missing local response");
           if (next.holdHeaders) return;
@@ -86,8 +88,10 @@ describe("guardedRequest", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
+    vi.unstubAllEnvs();
     replies.length = 0;
     opened.length = 0;
+    sentBodies.length = 0;
     transport();
     vi.mocked(resolve4).mockResolvedValue(["8.8.8.8"]);
     vi.mocked(resolve6).mockResolvedValue(["2001:4860:4860::8888"]);
@@ -129,7 +133,7 @@ describe("guardedRequest", () => {
     await expect(
       guardedRequest("https://example.com/", {
         maxBytes: 100,
-        allowedHosts: ["html.duckduckgo.com"],
+        allowedHosts: ["api.exa.ai"],
       }),
     ).rejects.toThrow(/refused/i);
   });
@@ -294,14 +298,15 @@ describe("guardedRequest", () => {
   });
 
   it("rejects compressed search content at its decoded cap", async () => {
+    vi.stubEnv("EXA_API_KEY", "test-exa-key");
     reply(
       200,
-      { "content-type": "text/html", "content-encoding": "gzip" },
+      { "content-type": "application/json", "content-encoding": "gzip" },
       gzipSync("a".repeat(1024 * 1024)),
     );
     await expect(
       Reflect.apply(registeredTool("web_search").execute, undefined, ["test", { query: "test" }]),
-    ).rejects.toThrow("Search page exceeded download cap");
+    ).rejects.toThrow("Exa response exceeded download cap");
     expect(opened).toHaveLength(1);
     expect(opened[0].destroyed).toBe(true);
   });
@@ -484,6 +489,41 @@ describe("guardedRequest", () => {
       );
     }
     expect(opened.every((stream) => stream.destroyed)).toBe(true);
+  });
+
+  it("posts a JSON body with extra headers and reports the HTTP status of a failure", async () => {
+    reply(200, { "content-type": "application/json" }, '{"results":[]}');
+    const result = await guardedRequest("https://api.example.com/search", {
+      maxBytes: 100,
+      json: { query: "café" },
+      headers: { "x-api-key": "test-key" },
+    });
+    expect(result.body).toBe('{"results":[]}');
+    const [, options] = vi.mocked(httpsRequest).mock.calls[0];
+    expect(options).toMatchObject({
+      method: "POST",
+      headers: {
+        Host: "api.example.com",
+        "Content-Type": "application/json",
+        "Content-Length": "17",
+        "x-api-key": "test-key",
+      },
+    });
+    expect(sentBodies[0]).toBe('{"query":"café"}');
+
+    reply(402, { "content-type": "application/json" }, '{"error":"no credits"}');
+    await expect(
+      guardedRequest("https://api.example.com/search", { maxBytes: 100, json: {} }),
+    ).rejects.toMatchObject({ message: "HTTP 402", status: 402 });
+  });
+
+  it("refuses to follow a redirect for a request with a body", async () => {
+    reply(307, { location: "/elsewhere" });
+    await expect(
+      guardedRequest("https://api.example.com/search", { maxBytes: 100, json: {} }),
+    ).rejects.toThrow(/redirect/i);
+    expect(httpsRequest).toHaveBeenCalledTimes(1);
+    expect(opened[0].destroyed).toBe(true);
   });
 
   it("applies the same deadline to a stalled body and never falls back to HTTP on TLS failure", async () => {

@@ -1,12 +1,16 @@
 import { keyHint, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { guardedRequest } from "./guardedRequest.js";
+import { guardedRequest, GuardedRequestError } from "./guardedRequest.js";
 import { htmlToMarkdown } from "./htmlToMarkdown.js";
-import { parseDuckDuckGoResults, parseLiteResults, type SearchResult } from "./parseSearch.js";
 
 const SEARCH_BYTES = 1024 * 1024;
 const FETCH_BYTES = 5 * 1024 * 1024;
+// Keeps 20 results near 10,000 snippet characters. Exa treats highlights.maxCharacters
+// as a soft budget (it can keep a whole code block), so snippets are also cut locally.
+const SNIPPET_CHARACTERS = 500;
+
+type SearchResult = { title: string; url: string; snippet: string };
 
 function safeDisplay(text: string): string {
   return [...text]
@@ -29,7 +33,7 @@ export default function (pi: Pick<ExtensionAPI, "registerTool">) {
     name: "web_search",
     label: "Web Search",
     description:
-      "Search DuckDuckGo for current information. Returns titles, URLs, and snippets from untrusted pages. max_results must be 1..20 (default 8).",
+      "Search the web with Exa for current information. Requires EXA_API_KEY. Returns titles, URLs, and snippets from untrusted pages. max_results must be 1..20 (default 8).",
     promptSnippet: "Search the web for current information",
     parameters: Type.Object({
       query: Type.String({ description: "Search query" }),
@@ -180,28 +184,37 @@ async function webSearch(
   maxResults: number,
   signal?: AbortSignal,
 ): Promise<AgentToolResult<{ query: string; results: SearchResult[] }>> {
-  const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-  const res = await guardedRequest(url, {
-    signal,
-    maxBytes: SEARCH_BYTES,
-    allowedHosts: ["html.duckduckgo.com"],
-  });
-  if (res.downloadTruncated) throw new Error("Search page exceeded download cap");
-  let results = parseDuckDuckGoResults(res.body, maxResults);
-  const emptyHtml = isHtmlContentType(res.contentType) && !res.body.replace(/<[^>]*>/g, "").trim();
-  const challengeHtml = isHtmlContentType(res.contentType) && /captcha|challenge/i.test(res.body);
-  if (results.length === 0 && (emptyHtml || challengeHtml)) {
-    const lite = await guardedRequest(
-      `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`,
-      {
-        signal,
-        maxBytes: SEARCH_BYTES,
-        allowedHosts: ["lite.duckduckgo.com"],
+  const apiKey = process.env.EXA_API_KEY?.trim();
+  if (!apiKey) throw new Error("web_search needs an Exa API key. Set the EXA_API_KEY variable.");
+
+  let res;
+  try {
+    res = await guardedRequest("https://api.exa.ai/search", {
+      signal,
+      maxBytes: SEARCH_BYTES,
+      allowedHosts: ["api.exa.ai"],
+      headers: { "x-api-key": apiKey },
+      json: {
+        query,
+        type: "auto",
+        numResults: maxResults,
+        contents: { highlights: { maxCharacters: SNIPPET_CHARACTERS } },
       },
-    );
-    if (lite.downloadTruncated) throw new Error("Search page exceeded download cap");
-    results = parseLiteResults(lite.body, maxResults);
+    });
+  } catch (error) {
+    if (!(error instanceof GuardedRequestError)) throw error;
+    if (error.status === 401)
+      throw new Error("Exa rejected EXA_API_KEY (HTTP 401). Check the key.");
+    if (error.status === 402)
+      throw new Error(
+        "Exa search allowance is used up (HTTP 402). Add credits or wait for renewal.",
+      );
+    if (error.status === 429)
+      throw new Error("Exa rate limit reached (HTTP 429). Try again later.");
+    throw new Error(`Exa search failed: ${error.message}`);
   }
+  if (res.downloadTruncated) throw new Error("Exa response exceeded download cap");
+  const results = parseExaResults(res.body).slice(0, maxResults);
 
   if (results.length === 0) {
     return textResult("No results found.", { query, results: [] });
@@ -212,6 +225,51 @@ async function webSearch(
     .join("\n\n");
 
   return textResult(text, { query, results });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseExaResults(body: string): SearchResult[] {
+  let data: unknown;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    throw new Error("Exa returned a response that is not JSON");
+  }
+  if (!isRecord(data) || !Array.isArray(data.results))
+    throw new Error("Exa returned a response without results");
+  // One unusable result must not hide the others, so it is skipped.
+  const results = data.results.flatMap((item: unknown) => {
+    if (!isRecord(item) || typeof item.url !== "string" || !isHttpUrl(item.url)) return [];
+    const title = typeof item.title === "string" ? item.title.trim() : "";
+    if (!title) return [];
+    const highlight = Array.isArray(item.highlights) ? item.highlights[0] : undefined;
+    // Count code points so that a cut never splits a surrogate pair.
+    const characters = typeof highlight === "string" ? [...highlight] : [];
+    return {
+      title,
+      url: item.url,
+      snippet:
+        characters.length > SNIPPET_CHARACTERS
+          ? `${characters.slice(0, SNIPPET_CHARACTERS - 1).join("")}…`
+          : characters.join(""),
+    };
+  });
+  // Reporting skipped results as "No results found." would hide a bad response.
+  if (data.results.length > 0 && results.length === 0)
+    throw new Error("Exa returned no usable results");
+  return results;
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 // --- web_fetch implementation ---
