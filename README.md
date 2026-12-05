@@ -9,7 +9,7 @@ Extensions, subagents, and workflow prompts for [pi](https://github.com/earendil
 
 - **Subagent tool**: delegate work to specialized agents with isolated context windows. Single, parallel, and chained runs are synchronous by default; single and parallel runs can also start asynchronously, so the parent can message and monitor them.
 - **Ask user tool**: ask one or more structured questions and collect the answers in TUI or RPC mode.
-- **Web search and fetch**: search DuckDuckGo and fetch page content from a URL.
+- **Web search and fetch**: search the web with the Exa Search API and fetch page content from a URL. Search needs an `EXA_API_KEY`.
 - **Agent discovery**: browse and inspect the available agents with `/agents`.
 - **Commands browser**: list the registered slash commands with `/commands`.
 - **Session cost report**: view main-agent, subagent, nested, and combined token and cost totals with `/session-costs`.
@@ -36,6 +36,12 @@ pi -e git:github.com/theoklitosBam7/tb-pi-package
 ## Usage
 
 Once installed, the package's extensions, agents, prompts, and web-search skill are available in pi.
+
+`web_search` uses the [Exa Search API](https://exa.ai/docs/reference/search). Create a key in the [Exa dashboard](https://dashboard.exa.ai/api-keys) and export it before you start pi:
+
+```bash
+export EXA_API_KEY="your-key"
+```
 
 Detailed guides live in [`docs/`](docs/):
 

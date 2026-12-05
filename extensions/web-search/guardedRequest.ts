@@ -9,9 +9,23 @@ import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 const DEADLINE_MS = 15_000;
 const MAX_REDIRECTS = 10;
 
-class GuardedRequestError extends Error {}
+export class GuardedRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status?: number,
+  ) {
+    super(message);
+  }
+}
 
-type RequestOptions = { signal?: AbortSignal; maxBytes: number; allowedHosts?: readonly string[] };
+type RequestOptions = {
+  signal?: AbortSignal;
+  maxBytes: number;
+  allowedHosts?: readonly string[];
+  /** Sends a POST with this value as its JSON body. Redirects are refused. */
+  json?: unknown;
+  headers?: Record<string, string>;
+};
 type Result = {
   url: string;
   status: number;
@@ -189,6 +203,7 @@ export function pinnedTransportOptions(
   url: URL,
   address: string,
   signal: AbortSignal,
+  options: { headers?: Record<string, string> } = {},
 ): HttpsRequestOptions {
   const host = url.hostname.replace(/^\[|\]$/g, "");
   return {
@@ -196,6 +211,7 @@ export function pinnedTransportOptions(
     servername: host,
     signal,
     headers: {
+      ...options.headers,
       Host: url.host,
       "Accept-Encoding": "identity",
       Accept: "text/html,application/xhtml+xml,application/json,text/*",
@@ -211,31 +227,49 @@ async function requestOnce({
   address,
   maxBytes,
   signal,
+  json,
+  headers,
 }: {
   url: URL;
   address: string;
   maxBytes: number;
   signal: AbortSignal;
+  json?: unknown;
+  headers?: Record<string, string>;
 }): Promise<{
   response: IncomingMessage;
   contentType?: string;
   body: string;
   downloadTruncated: boolean;
 }> {
+  const requestBody = json === undefined ? undefined : JSON.stringify(json);
   const response = await new Promise<IncomingMessage>((resolve, reject) => {
-    const request = httpsRequest(url, pinnedTransportOptions(url, address, signal), resolve);
+    const options = pinnedTransportOptions(url, address, signal, {
+      headers:
+        requestBody === undefined
+          ? headers
+          : {
+              ...headers,
+              "Content-Type": "application/json",
+              "Content-Length": String(Buffer.byteLength(requestBody)),
+            },
+    });
+    if (requestBody !== undefined) options.method = "POST";
+    const request = httpsRequest(url, options, resolve);
     request.on("error", reject);
-    request.end();
+    request.end(requestBody);
   });
 
   const status = response.statusCode ?? 0;
   if ([301, 302, 303, 307, 308].includes(status)) {
     response.destroy();
+    // Following would either drop the body (303) or resend it and its headers elsewhere.
+    if (requestBody !== undefined) throw new GuardedRequestError("Refused redirect for POST");
     return { response, body: "", downloadTruncated: false };
   }
   if (status < 200 || status >= 300) {
     response.destroy();
-    throw new GuardedRequestError(`HTTP ${status}`);
+    throw new GuardedRequestError(`HTTP ${status}`, status);
   }
   const contentType = response.headers["content-type"];
   if (typeof contentType !== "string" || !acceptedContentType(contentType)) {
@@ -328,6 +362,8 @@ export async function guardedRequest(url: string, options: RequestOptions): Prom
             address,
             maxBytes: options.maxBytes,
             signal,
+            json: options.json,
+            headers: options.headers,
           });
           const status = response.statusCode ?? 0;
           if ([301, 302, 303, 307, 308].includes(status)) {

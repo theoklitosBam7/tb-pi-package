@@ -1,9 +1,26 @@
 import type { AgentToolResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import extension from "./index.js";
-import { guardedRequest } from "./guardedRequest.js";
+import { guardedRequest, GuardedRequestError } from "./guardedRequest.js";
 
-vi.mock("./guardedRequest.js", () => ({ guardedRequest: vi.fn() }));
+vi.mock("./guardedRequest.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./guardedRequest.js")>()),
+  guardedRequest: vi.fn(),
+}));
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+function exaResponse(body: unknown) {
+  return {
+    url: "https://api.exa.ai/search",
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify(body),
+    downloadTruncated: false,
+  };
+}
 
 type RegisteredTool = Pick<ToolDefinition, "execute">;
 
@@ -70,111 +87,133 @@ describe("web-search tool execution", () => {
     expect(guardedRequest).not.toHaveBeenCalled();
   });
 
-  it("keeps search defaults and structured results", async () => {
-    vi.mocked(guardedRequest).mockResolvedValueOnce({
-      url: "https://html.duckduckgo.com/html/",
-      status: 200,
-      contentType: "text/html",
-      body: '<div class="result__body"><a class="result__a" href="https://example.com/">Example</a><a class="result__snippet">A result</a></div>',
-      downloadTruncated: false,
-    });
-    const result = await run(tools().web_search, { query: "  example " });
-    expect(guardedRequest).toHaveBeenCalledWith(
-      expect.stringContaining("q=example"),
-      expect.objectContaining({ maxBytes: 1048576, allowedHosts: ["html.duckduckgo.com"] }),
-    );
-    expect(result.details).toEqual({
-      query: "example",
-      results: [{ title: "Example", url: "https://example.com/", snippet: "A result" }],
-    });
-  });
-
-  it("tries Lite for empty HTML but not for an HTTP 429", async () => {
-    vi.mocked(guardedRequest).mockReset();
-    vi.mocked(guardedRequest)
-      .mockResolvedValueOnce({
-        url: "https://html.duckduckgo.com/html/",
-        status: 200,
-        contentType: "text/html",
-        body: "<html></html>",
-        downloadTruncated: false,
-      })
-      .mockResolvedValueOnce({
-        url: "https://lite.duckduckgo.com/lite/",
-        status: 200,
-        contentType: "text/html",
-        body: "<html></html>",
-        downloadTruncated: false,
-      });
-    expect(resultText(await run(tools().web_search, { query: "none" }))).toBe("No results found.");
-    expect(guardedRequest).toHaveBeenCalledTimes(2);
-    expect(vi.mocked(guardedRequest).mock.calls[1][1].allowedHosts).toEqual([
-      "lite.duckduckgo.com",
-    ]);
-    vi.mocked(guardedRequest).mockReset().mockRejectedValueOnce(new Error("HTTP 429"));
-    await expect(run(tools().web_search, { query: "rate limit" })).rejects.toThrow("HTTP 429");
-    expect(guardedRequest).toHaveBeenCalledTimes(1);
-  });
-
-  it("tries Lite for a challenge page", async () => {
+  it("searches Exa and maps highlights, then text, to snippets", async () => {
+    vi.stubEnv("EXA_API_KEY", "test-exa-key");
     vi.mocked(guardedRequest)
       .mockReset()
-      .mockResolvedValueOnce({
-        url: "https://html.duckduckgo.com/html/",
-        status: 200,
-        contentType: "text/html",
-        body: "<html><body>Please complete the CAPTCHA challenge.</body></html>",
-        downloadTruncated: false,
-      })
-      .mockResolvedValueOnce({
-        url: "https://lite.duckduckgo.com/lite/",
-        status: 200,
-        contentType: "text/html",
-        body: '<tr><td><a class="result-link" href="https://example.com/">Example</a></td></tr>',
-        downloadTruncated: false,
-      });
-    const result = await run(tools().web_search, { query: "example" });
+      .mockResolvedValueOnce(
+        exaResponse({
+          results: [
+            {
+              title: "First",
+              url: "https://example.com/1",
+              highlights: ["Top highlight", "Second highlight"],
+              text: "Ignored text",
+            },
+            { title: "Second", url: "https://example.com/2", text: "Page text" },
+            { url: "https://example.com/3" },
+          ],
+        }),
+      );
+    const result = await run(tools().web_search, { query: "  example ", max_results: 3 });
+    expect(guardedRequest).toHaveBeenCalledWith("https://api.exa.ai/search", {
+      signal: undefined,
+      maxBytes: 1048576,
+      allowedHosts: ["api.exa.ai"],
+      headers: { "x-api-key": "test-exa-key" },
+      json: {
+        query: "example",
+        type: "auto",
+        numResults: 3,
+        contents: { highlights: { maxCharacters: 500 } },
+      },
+    });
+    expect(result.details).toEqual({
+      query: "example",
+      results: [
+        { title: "First", url: "https://example.com/1", snippet: "Top highlight" },
+        { title: "Second", url: "https://example.com/2", snippet: "Page text" },
+        { title: "https://example.com/3", url: "https://example.com/3", snippet: "" },
+      ],
+    });
+    expect(resultText(result)).toBe(
+      "1. First\n   https://example.com/1\n   Top highlight\n\n" +
+        "2. Second\n   https://example.com/2\n   Page text\n\n" +
+        "3. https://example.com/3\n   https://example.com/3\n   ",
+    );
+  });
+
+  it("cuts a snippet that Exa returns over the 500 character limit", async () => {
+    vi.stubEnv("EXA_API_KEY", "test-exa-key");
+    vi.mocked(guardedRequest)
+      .mockReset()
+      .mockResolvedValueOnce(
+        exaResponse({
+          results: [
+            { title: "Exact", url: "https://example.com/exact", highlights: ["b".repeat(500)] },
+            { title: "Long", url: "https://example.com/long", highlights: ["a".repeat(1482)] },
+            { title: "Text", url: "https://example.com/text", text: "c".repeat(501) },
+          ],
+        }),
+      );
+    const result = await run(tools().web_search, { query: "long" });
     expect(result.details).toMatchObject({
-      results: [{ title: "Example", url: "https://example.com/", snippet: "" }],
+      results: [
+        { snippet: "b".repeat(500) },
+        { snippet: `${"a".repeat(499)}…` },
+        { snippet: `${"c".repeat(499)}…` },
+      ],
     });
   });
 
-  it("does not try Lite for non-HTML or ordinary no-results HTML", async () => {
-    for (const response of [
-      { contentType: "application/json", body: '{"error":"unavailable"}' },
-      { contentType: "text/html", body: "<html><body>No results found.</body></html>" },
-    ]) {
+  it("refuses to search without EXA_API_KEY", async () => {
+    vi.stubEnv("EXA_API_KEY", "");
+    vi.mocked(guardedRequest).mockReset();
+    await expect(run(tools().web_search, { query: "test" })).rejects.toThrow("EXA_API_KEY");
+    expect(guardedRequest).not.toHaveBeenCalled();
+  });
+
+  it("reports only a successful empty response as no results", async () => {
+    vi.stubEnv("EXA_API_KEY", "test-exa-key");
+    vi.mocked(guardedRequest)
+      .mockReset()
+      .mockResolvedValueOnce(exaResponse({ results: [] }));
+    const result = await run(tools().web_search, { query: "nothing" });
+    expect(resultText(result)).toBe("No results found.");
+    expect(result.details).toEqual({ query: "nothing", results: [] });
+  });
+
+  it("reports Exa auth, allowance, and rate limit failures without the key", async () => {
+    vi.stubEnv("EXA_API_KEY", "secret-exa-key");
+    const cases: [number, RegExp][] = [
+      [401, /EXA_API_KEY.*HTTP 401/],
+      [402, /allowance.*HTTP 402/],
+      [429, /rate limit.*HTTP 429/],
+    ];
+    for (const [status, message] of cases) {
       vi.mocked(guardedRequest)
         .mockReset()
-        .mockResolvedValueOnce({
-          url: "https://html.duckduckgo.com/html/",
-          status: 200,
-          ...response,
-          downloadTruncated: false,
-        });
-      const result = await run(tools().web_search, { query: "not found" });
-      expect(resultText(result)).toBe("No results found.");
-      expect(guardedRequest).toHaveBeenCalledTimes(1);
+        .mockRejectedValueOnce(new GuardedRequestError(`HTTP ${status}`, status));
+      const failure = run(tools().web_search, { query: "test" });
+      await expect(failure).rejects.toThrow(message);
+      await expect(failure).rejects.not.toThrow(/secret-exa-key/);
     }
   });
 
-  it("keeps cancellation and Lite failure distinct from empty results", async () => {
+  it("refuses a malformed or capped Exa response", async () => {
+    vi.stubEnv("EXA_API_KEY", "test-exa-key");
+    for (const response of [
+      { ...exaResponse({}), body: "<html>not json</html>" },
+      exaResponse({ error: "no results field" }),
+      exaResponse({ results: [{ title: "No URL" }] }),
+      { ...exaResponse({ results: [] }), downloadTruncated: true },
+    ]) {
+      vi.mocked(guardedRequest).mockReset().mockResolvedValueOnce(response);
+      await expect(run(tools().web_search, { query: "test" })).rejects.toThrow(/Exa/);
+    }
+  });
+
+  it("passes cancellation to the Exa request", async () => {
+    vi.stubEnv("EXA_API_KEY", "test-exa-key");
     vi.mocked(guardedRequest)
       .mockReset()
-      .mockResolvedValueOnce({
-        url: "https://html.duckduckgo.com/html/",
-        status: 200,
-        contentType: "text/html",
-        body: "",
-        downloadTruncated: false,
-      })
       .mockRejectedValueOnce(Object.assign(new Error("Request cancelled"), { name: "AbortError" }));
     const controller = new AbortController();
     controller.abort();
     await expect(
       run(tools().web_search, { query: "test" }, controller.signal),
     ).rejects.toMatchObject({ name: "AbortError" });
-    expect(vi.mocked(guardedRequest).mock.calls[1][1].signal).toBe(controller.signal);
+    expect(vi.mocked(guardedRequest).mock.calls[0][1].signal).toBe(controller.signal);
   });
 
   it("returns the HTML title in details without adding a heading", async () => {
@@ -189,20 +228,6 @@ describe("web-search tool execution", () => {
     expect(result.details).toMatchObject({ title: "Page title", url: "https://example.com/final" });
     expect(resultText(result)).toContain("Body");
     expect(resultText(result)).not.toContain("# Page title");
-  });
-
-  it("refuses a search page limited by decoded bytes", async () => {
-    vi.mocked(guardedRequest).mockReset().mockResolvedValueOnce({
-      url: "https://html.duckduckgo.com/html/",
-      status: 200,
-      contentType: "text/html",
-      body: "<p>partial result</p>",
-      downloadTruncated: true,
-    });
-    await expect(run(tools().web_search, { query: "test" })).rejects.toThrow(
-      "Search page exceeded download cap",
-    );
-    expect(guardedRequest).toHaveBeenCalledTimes(1);
   });
 
   it("paginates only within the downloaded prefix and identifies the cap", async () => {
