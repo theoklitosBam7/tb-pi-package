@@ -1,0 +1,56 @@
+# git-cliff config for release notes. The prepare-release skill drafts notes with
+# `pnpm exec git-cliff --unreleased --tag v<version>`.
+# Groups follow .github/RELEASE_TEMPLATE.md. The HTML comments only fix the group order;
+# the template strips them. A breaking change needs "!" in the PR title or a
+# "BREAKING CHANGE:" footer in the squash message.
+
+[changelog]
+header = ""
+body = """
+{% if version %}\
+## [{{ version | trim_start_matches(pat="v") }}]\
+{% if previous.version %}(https://github.com/theoklitosBam7/tb-pi-package/compare/{{ previous.version }}...{{ version }}){% else %}(https://github.com/theoklitosBam7/tb-pi-package/releases/tag/{{ version }}){% endif %} \
+- {{ timestamp | date(format="%Y-%m-%d") }}
+{% else %}\
+## Unreleased
+{% endif %}\
+{% set breaking = commits | filter(attribute="breaking", value=true) %}\
+{% if breaking | length > 0 %}
+> [!IMPORTANT]
+> **Breaking changes**
+{% for commit in breaking %}\
+> - {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }}\
+{% if commit.breaking_description and commit.breaking_description != commit.message %} — {{ commit.breaking_description }}{% endif %}
+{% endfor %}\
+{% endif %}\
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim }}
+{% for commit in commits %}
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }}\
+{% endfor %}
+{% endfor %}\n
+"""
+trim = true
+
+[git]
+conventional_commits = true
+# Keep the two old non-conventional subjects under "Other Changes".
+filter_unconventional = false
+split_commits = false
+protect_breaking_commits = true
+commit_preprocessors = [
+  # Squash subjects end with "(#123)"; turn it into a PR link.
+  { pattern = '\(#(\d+)\)', replace = "([#${1}](https://github.com/theoklitosBam7/tb-pi-package/pull/${1}))" },
+]
+commit_parsers = [
+  # Release PRs: version bumps, not changes to report.
+  { message = '^chore\(release\)', skip = true },
+  { message = '^chore: version', skip = true },
+  { message = '^feat', group = "<!-- 0 -->What's New" },
+  { message = '^(chore|build|ci|refactor|perf|test|style)', group = "<!-- 1 -->Improvements" },
+  { message = '^fix', group = "<!-- 2 -->Bug Fixes" },
+  { message = '^docs?', group = "<!-- 3 -->Documentation" },
+  { message = '.*', group = "<!-- 4 -->Other Changes" },
+]
+tag_pattern = "v[0-9].*"
+sort_commits = "oldest"
