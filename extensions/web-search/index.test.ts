@@ -1,5 +1,5 @@
 import type { AgentToolResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import extension from "./index.js";
 import { guardedRequest, GuardedRequestError } from "./guardedRequest.js";
 
@@ -7,6 +7,10 @@ vi.mock("./guardedRequest.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./guardedRequest.js")>()),
   guardedRequest: vi.fn(),
 }));
+
+beforeEach(() => {
+  vi.stubEnv("EXA_API_KEY", "test-exa-key");
+});
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -87,8 +91,7 @@ describe("web-search tool execution", () => {
     expect(guardedRequest).not.toHaveBeenCalled();
   });
 
-  it("searches Exa and maps highlights, then text, to snippets", async () => {
-    vi.stubEnv("EXA_API_KEY", "test-exa-key");
+  it("searches Exa and maps the first highlight to the snippet", async () => {
     vi.mocked(guardedRequest)
       .mockReset()
       .mockResolvedValueOnce(
@@ -101,7 +104,6 @@ describe("web-search tool execution", () => {
               text: "Ignored text",
             },
             { title: "Second", url: "https://example.com/2", text: "Page text" },
-            { url: "https://example.com/3" },
           ],
         }),
       );
@@ -122,37 +124,65 @@ describe("web-search tool execution", () => {
       query: "example",
       results: [
         { title: "First", url: "https://example.com/1", snippet: "Top highlight" },
-        { title: "Second", url: "https://example.com/2", snippet: "Page text" },
-        { title: "https://example.com/3", url: "https://example.com/3", snippet: "" },
+        { title: "Second", url: "https://example.com/2", snippet: "" },
       ],
     });
     expect(resultText(result)).toBe(
       "1. First\n   https://example.com/1\n   Top highlight\n\n" +
-        "2. Second\n   https://example.com/2\n   Page text\n\n" +
-        "3. https://example.com/3\n   https://example.com/3\n   ",
+        "2. Second\n   https://example.com/2\n   ",
     );
   });
 
-  it("cuts a snippet that Exa returns over the 500 character limit", async () => {
-    vi.stubEnv("EXA_API_KEY", "test-exa-key");
+  it("cuts a snippet over 500 characters without splitting a surrogate pair", async () => {
     vi.mocked(guardedRequest)
       .mockReset()
       .mockResolvedValueOnce(
         exaResponse({
           results: [
-            { title: "Exact", url: "https://example.com/exact", highlights: ["b".repeat(500)] },
+            {
+              title: "Exact",
+              url: "https://example.com/exact",
+              highlights: [`${"b".repeat(499)}😀`],
+            },
             { title: "Long", url: "https://example.com/long", highlights: ["a".repeat(1482)] },
-            { title: "Text", url: "https://example.com/text", text: "c".repeat(501) },
+            {
+              title: "Emoji at cut",
+              url: "https://example.com/emoji",
+              highlights: [`${"c".repeat(498)}😀${"d".repeat(10)}`],
+            },
           ],
         }),
       );
     const result = await run(tools().web_search, { query: "long" });
     expect(result.details).toMatchObject({
       results: [
-        { snippet: "b".repeat(500) },
+        { snippet: `${"b".repeat(499)}😀` },
         { snippet: `${"a".repeat(499)}…` },
-        { snippet: `${"c".repeat(499)}…` },
+        { snippet: `${"c".repeat(498)}😀…` },
       ],
+    });
+  });
+
+  it("skips results without a title or an HTTP(S) URL and keeps the others", async () => {
+    vi.mocked(guardedRequest)
+      .mockReset()
+      .mockResolvedValueOnce(
+        exaResponse({
+          results: [
+            { title: "No URL", highlights: ["missing"] },
+            { title: "Script", url: "javascript:alert(1)" },
+            { title: "Not a URL", url: "not a url" },
+            "not an object",
+            { url: "https://example.com/untitled", highlights: ["untitled"] },
+            { title: "   ", url: "https://example.com/blank", highlights: ["blank"] },
+            { title: "Kept", url: "http://example.com/kept", highlights: ["kept"] },
+          ],
+        }),
+      );
+    const result = await run(tools().web_search, { query: "mixed", max_results: 1 });
+    expect(result.details).toEqual({
+      query: "mixed",
+      results: [{ title: "Kept", url: "http://example.com/kept", snippet: "kept" }],
     });
   });
 
@@ -164,7 +194,6 @@ describe("web-search tool execution", () => {
   });
 
   it("reports only a successful empty response as no results", async () => {
-    vi.stubEnv("EXA_API_KEY", "test-exa-key");
     vi.mocked(guardedRequest)
       .mockReset()
       .mockResolvedValueOnce(exaResponse({ results: [] }));
@@ -191,11 +220,12 @@ describe("web-search tool execution", () => {
   });
 
   it("refuses a malformed or capped Exa response", async () => {
-    vi.stubEnv("EXA_API_KEY", "test-exa-key");
     for (const response of [
       { ...exaResponse({}), body: "<html>not json</html>" },
       exaResponse({ error: "no results field" }),
-      exaResponse({ results: [{ title: "No URL" }] }),
+      exaResponse({
+        results: [{ title: "No URL" }, { url: "https://example.com/untitled" }],
+      }),
       { ...exaResponse({ results: [] }), downloadTruncated: true },
     ]) {
       vi.mocked(guardedRequest).mockReset().mockResolvedValueOnce(response);
@@ -204,7 +234,6 @@ describe("web-search tool execution", () => {
   });
 
   it("passes cancellation to the Exa request", async () => {
-    vi.stubEnv("EXA_API_KEY", "test-exa-key");
     vi.mocked(guardedRequest)
       .mockReset()
       .mockRejectedValueOnce(Object.assign(new Error("Request cancelled"), { name: "AbortError" }));

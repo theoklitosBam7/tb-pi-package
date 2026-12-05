@@ -240,21 +240,36 @@ function parseExaResults(body: string): SearchResult[] {
   }
   if (!isRecord(data) || !Array.isArray(data.results))
     throw new Error("Exa returned a response without results");
-  return data.results.map((item: unknown) => {
-    if (!isRecord(item) || typeof item.url !== "string" || !item.url)
-      throw new Error("Exa returned a result without a URL");
+  // One unusable result must not hide the others, so it is skipped.
+  const results = data.results.flatMap((item: unknown) => {
+    if (!isRecord(item) || typeof item.url !== "string" || !isHttpUrl(item.url)) return [];
+    const title = typeof item.title === "string" ? item.title.trim() : "";
+    if (!title) return [];
     const highlight = Array.isArray(item.highlights) ? item.highlights[0] : undefined;
-    const snippet =
-      typeof highlight === "string" ? highlight : typeof item.text === "string" ? item.text : "";
+    // Count code points so that a cut never splits a surrogate pair.
+    const characters = typeof highlight === "string" ? [...highlight] : [];
     return {
-      title: typeof item.title === "string" && item.title ? item.title : item.url,
+      title,
       url: item.url,
       snippet:
-        snippet.length > SNIPPET_CHARACTERS
-          ? `${snippet.slice(0, SNIPPET_CHARACTERS - 1)}…`
-          : snippet,
+        characters.length > SNIPPET_CHARACTERS
+          ? `${characters.slice(0, SNIPPET_CHARACTERS - 1).join("")}…`
+          : characters.join(""),
     };
   });
+  // Reporting skipped results as "No results found." would hide a bad response.
+  if (data.results.length > 0 && results.length === 0)
+    throw new Error("Exa returned no usable results");
+  return results;
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 // --- web_fetch implementation ---
