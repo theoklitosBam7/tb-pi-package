@@ -27,36 +27,73 @@ describe("check-pr-title", () => {
     }
   });
 
-  it("requires the breaking-change box and the title marker to agree", () => {
-    expect(check("fix(web-search)!: replace the backend", typeOfChange(true)).passed).toBe(true);
-    expect(check("fix(web-search): replace the backend", typeOfChange(false)).passed).toBe(true);
-    const missingMarker = check("fix(web-search): replace the backend", typeOfChange(true));
-    expect(missingMarker.passed).toBe(false);
-    expect(missingMarker.output).toContain('title has no "!"');
-    expect(check("fix(web-search)!: replace the backend", typeOfChange(false)).passed).toBe(false);
+  it("reports a missing title marker with a fix", () => {
+    const result = check("fix(web-search): replace the backend", typeOfChange(true));
+    expect(result.passed).toBe(false);
+    expect(result.output).toContain('title has no "!"');
   });
 
-  it("reads the box only from the Type of Change section, outside fences and comments", () => {
-    const decoys = [
-      // A checked example inside a fence under Evidence.
-      "## Evidence\n\n```markdown\n- [x] Breaking change\n```\n",
-      // A checked example inside an HTML comment, still inside Type of Change.
-      "<!--\n- [x] Breaking change\n-->\n",
-      // A checked box in another section.
-      "## Pre-flight Checklist\n\n- [x] Breaking change\n",
-      // An unclosed fence: GitHub renders it as code through the end of the body.
-      "```markdown\n- [x] Breaking change\n",
-    ];
-    for (const decoy of decoys) {
-      const body = `${typeOfChange(false)}\n${decoy}`;
-      expect(check("fix: normal change", body).passed, decoy).toBe(true);
-      expect(check("fix!: normal change", body).passed, decoy).toBe(false);
-    }
-  });
+  // Each body states whether its real "Breaking change" box is checked. A plain title
+  // must pass only when it is not, and a title with "!" only when it is.
+  const FENCE = "```";
+  const BODIES: { name: string; body: string; breaking: boolean }[] = [
+    { name: "real box checked", body: typeOfChange(true), breaking: true },
+    { name: "real box unchecked", body: typeOfChange(false), breaking: false },
+    {
+      name: "checked example in a closed fence under Evidence",
+      body: `${typeOfChange(false)}\n## Evidence\n\n${FENCE}markdown\n- [x] Breaking change\n${FENCE}\n`,
+      breaking: false,
+    },
+    {
+      name: "checked example in an HTML comment inside the section",
+      body: `${typeOfChange(false)}<!--\n- [x] Breaking change\n-->\n`,
+      breaking: false,
+    },
+    {
+      name: "checked box in another section",
+      body: `${typeOfChange(false)}\n## Pre-flight Checklist\n\n- [x] Breaking change\n`,
+      breaking: false,
+    },
+    {
+      name: "unclosed fence runs to the end of the body",
+      body: `${typeOfChange(false)}\n${FENCE}markdown\n- [x] Breaking change\n`,
+      breaking: false,
+    },
+    {
+      name: "fence marker inside an HTML comment above the section",
+      body: `<!--\n${FENCE}\n-->\n\n${typeOfChange(true)}`,
+      breaking: true,
+    },
+    {
+      name: "fence line with an info string does not close the fence",
+      body: `${typeOfChange(false)}\n${FENCE}markdown\ntext\n${FENCE}markdown\n- [x] Breaking change\n${FENCE}\n`,
+      breaking: false,
+    },
+    {
+      name: "shorter or other-character marker does not close the fence",
+      body: `${typeOfChange(false)}\n~~~~\n~~~\n${FENCE}\n- [x] Breaking change\n~~~~\n`,
+      breaking: false,
+    },
+    {
+      name: "checked box in indented code",
+      body: `${typeOfChange(false)}\n    - [x] Breaking change\n`,
+      breaking: false,
+    },
+    {
+      name: "heading with closing hashes",
+      body: "## Type of Change ##\n\n- [x] Breaking change\n",
+      breaking: true,
+    },
+    {
+      name: "CRLF line endings from GitHub",
+      body: typeOfChange(true).replaceAll("\n", "\r\n"),
+      breaking: true,
+    },
+    { name: "no Type of Change section", body: "- [x] Breaking change\n", breaking: false },
+  ];
 
-  it("reads a GitHub body with CRLF line endings", () => {
-    const body = typeOfChange(true).replaceAll("\n", "\r\n");
-    expect(check("feat!: drop the old flag", body).passed).toBe(true);
-    expect(check("feat: drop the old flag", body).passed).toBe(false);
+  it.each(BODIES)("reads the real box: $name", ({ body, breaking }) => {
+    expect(check("fix: change", body).passed).toBe(!breaking);
+    expect(check("fix!: change", body).passed).toBe(breaking);
   });
 });
