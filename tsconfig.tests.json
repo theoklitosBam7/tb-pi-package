@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
-  "include": ["extensions/**/*.test.ts", "vitest.config.ts"],
+  "include": ["extensions/**/*.test.ts", "scripts/**/*.test.ts", "vitest.config.ts"],
   "exclude": []
 }

@@ -17,8 +17,22 @@ const TYPES = [
   "revert",
 ];
 const TITLE_PATTERN = new RegExp(`^(${TYPES.join("|")})(\\([\\w./-]+\\))?(!)?: \\S`);
-// The "Breaking change" item in .github/pull_request_template.md, checked.
+// The checked "Breaking change" item under "## Type of Change" in
+// .github/pull_request_template.md.
 const BREAKING_CHECKBOX = /^\s*-\s*\[[xX]\]\s*Breaking change\s*$/m;
+const FENCED_BLOCK = /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1[^\n]*$/gm;
+const HTML_COMMENT = /<!--[\s\S]*?-->/g;
+
+/**
+ * Returns the text of the "## Type of Change" section, without fenced blocks and
+ * HTML comments, so examples and template hints elsewhere in the body cannot
+ * count as the real checkbox.
+ */
+function typeOfChangeSection(body) {
+  const visible = body.replaceAll("\r\n", "\n").replace(FENCED_BLOCK, "").replace(HTML_COMMENT, "");
+  const section = /^##\s+Type of Change\s*$([\s\S]*?)(?=^#{1,2}\s|(?![\s\S]))/m.exec(visible);
+  return section ? section[1] : "";
+}
 
 const title = process.env.PR_TITLE ?? "";
 const body = process.env.PR_BODY ?? "";
@@ -32,7 +46,7 @@ if (!match) {
   );
 } else {
   const titleIsBreaking = match[3] === "!";
-  const bodyIsBreaking = BREAKING_CHECKBOX.test(body);
+  const bodyIsBreaking = BREAKING_CHECKBOX.test(typeOfChangeSection(body));
   if (bodyIsBreaking && !titleIsBreaking) {
     errors.push(
       'The PR is marked as a breaking change, but the title has no "!". ' +
