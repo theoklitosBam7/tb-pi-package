@@ -44,6 +44,8 @@ describe("check-pr-title", () => {
       "<!--\n- [x] Breaking change\n-->\n",
       // A checked box in another section.
       "## Pre-flight Checklist\n\n- [x] Breaking change\n",
+      // An unclosed fence: GitHub renders it as code through the end of the body.
+      "```markdown\n- [x] Breaking change\n",
     ];
     for (const decoy of decoys) {
       const body = `${typeOfChange(false)}\n${decoy}`;

@@ -20,7 +20,8 @@ const TITLE_PATTERN = new RegExp(`^(${TYPES.join("|")})(\\([\\w./-]+\\))?(!)?: \
 // The checked "Breaking change" item under "## Type of Change" in
 // .github/pull_request_template.md.
 const BREAKING_CHECKBOX = /^\s*-\s*\[[xX]\]\s*Breaking change\s*$/m;
-const FENCED_BLOCK = /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1[^\n]*$/gm;
+// A fence without a closer runs to the end of the body, as GitHub renders it.
+const FENCED_BLOCK = /^ {0,3}(`{3,}|~{3,})[^\n]*[\s\S]*?(?:\n {0,3}\1[^\n]*$|(?![\s\S]))/gm;
 const HTML_COMMENT = /<!--[\s\S]*?-->/g;
 
 /**
