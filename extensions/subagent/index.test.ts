@@ -3378,6 +3378,63 @@ describe("subagent tool guidance", () => {
 });
 
 describe("subagent execution options", () => {
+  it.each([
+    [
+      "[$&] $$ {previous}",
+      "A {previous} B {previous}",
+      "A [$&] $$ {previous} B [$&] $$ {previous}",
+    ],
+    ["", "Review: {previous}", "Review: "],
+    ["unused", "Independent task", "Independent task"],
+  ])("passes literal chain output to the next task: %s", async (text, task, expected) => {
+    const project = createPersistenceTestProject(
+      "chain-output-",
+      "---\nname: worker\ndescription: Test worker\n---\n",
+    );
+    vi.mocked(spawn).mockImplementation(() => {
+      const child = createPersistenceTestChild();
+      queueMicrotask(() => {
+        emitPersistenceTestMessage(child, {
+          role: "assistant",
+          content: [{ type: "text", text }],
+          api: "test-api",
+          provider: "test-provider",
+          model: "test-model",
+          stopReason: "stop",
+          timestamp: 1,
+        });
+        child.emit("close", 0, null);
+      });
+      return child as never;
+    });
+
+    try {
+      await registerPersistenceTestTools().agent.execute(
+        "chain-output",
+        {
+          chain: [
+            { agent: "worker", task: "First step" },
+            { agent: "worker", task },
+          ],
+          agentScope: "project",
+          confirmProjectAgents: false,
+        },
+        undefined,
+        undefined,
+        {
+          cwd: project,
+          hasUI: false,
+          sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
+        },
+      );
+      expect(vi.mocked(spawn).mock.calls[1][1]).toContain(`Task: ${expected}`);
+    } finally {
+      vi.mocked(spawn).mockReset();
+      vi.unstubAllEnvs();
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it("uses explicit parent model and thinking instead of scout settings", async () => {
     const project = createPersistenceTestProject(
       "explicit-inherit-",
