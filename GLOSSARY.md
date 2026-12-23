@@ -41,7 +41,7 @@ _Avoid_: Pipeline
 ## Reports and outcomes
 
 **Progress report**:
-An update that a subagent sends to the calling agent while its run is active. A report does not request a reply and is separate from the run's final result.
+An update that a subagent sends to the calling agent while its run is active. A report waits for the calling agent's next turn unless it is marked as needing a reply. It is separate from the run's final result.
 _Avoid_: Result
 
 **Run result**:

@@ -17,7 +17,12 @@ const SOCKET_ENV = "SUBAGENT_REPORT_SOCKET";
 const TOKEN_ENV = "SUBAGENT_REPORT_TOKEN";
 const RUN_ID_ENV = "SUBAGENT_REPORT_RUN_ID";
 
-export type ChildReport = { runId: string; reportId: string; message: string };
+export type ChildReport = {
+  runId: string;
+  reportId: string;
+  message: string;
+  needsReply: boolean;
+};
 export type ReportDecision = { accepted: true } | { accepted: false; reason: string };
 export type ReportServer = {
   socketPath: string;
@@ -163,7 +168,12 @@ export async function createReportServer(options: {
     }
 
     activeReports += 1;
-    const report = { runId: options.runId, reportId, message: value.message };
+    const report = {
+      runId: options.runId,
+      reportId,
+      message: value.message,
+      needsReply: value.needsReply === true,
+    };
     let timeout: ReturnType<typeof setTimeout> | undefined;
     const decision = Promise.race([
       Promise.resolve().then(() => options.onReport(report)),
@@ -220,7 +230,7 @@ export async function createReportServer(options: {
   };
 }
 
-async function submitReport(message: string): Promise<ReportDecision> {
+async function submitReport(message: string, needsReply: boolean): Promise<ReportDecision> {
   const socketPath = process.env[SOCKET_ENV];
   const token = process.env[TOKEN_ENV];
   const runId = process.env[RUN_ID_ENV];
@@ -243,7 +253,9 @@ async function submitReport(message: string): Promise<ReportDecision> {
       else reject(new Error("Parent returned an invalid report decision"));
     };
     socket.once("connect", () => {
-      socket.write(`${JSON.stringify({ runId, token, reportId: randomUUID(), message })}\n`);
+      socket.write(
+        `${JSON.stringify({ runId, token, reportId: randomUUID(), message, needsReply })}\n`,
+      );
     });
     socket.on("data", (chunk) => {
       data = Buffer.concat([data, chunk]);
@@ -275,12 +287,18 @@ const reportTool = defineTool({
   name: "report_to_parent",
   label: "Report to parent",
   description:
-    "Send a short progress report to the parent agent. The call returns when the parent accepts or rejects it; it does not wait for a reply.",
+    "Send a short progress report to the parent agent. The call returns when the parent accepts or rejects it; it does not wait for a reply. The parent reads the report on its next turn unless needsReply is true.",
   parameters: Type.Object({
     message: Type.String({ description: "A concise progress report for the parent agent." }),
+    needsReply: Type.Optional(
+      Type.Boolean({
+        description:
+          "Set to true only when the parent must act now, for example to answer a question. A reply arrives as a new message while you keep working; it cannot reach you after you finish.",
+      }),
+    ),
   }),
-  async execute(_toolCallId, { message }) {
-    const decision = await submitReport(message);
+  async execute(_toolCallId, { message, needsReply }) {
+    const decision = await submitReport(message, needsReply ?? false);
     return {
       content: [
         {

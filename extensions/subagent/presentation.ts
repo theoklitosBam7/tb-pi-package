@@ -524,8 +524,10 @@ export function formatReportNotification(options: {
   agent: string;
   runId: string;
   content: string;
+  needsReply: boolean;
 }): string {
-  return `Subagent ${options.agent} report (run ${options.runId}):\n${sanitizeText(options.content)}`;
+  const request = options.needsReply ? ", reply with agent_send" : "";
+  return `Subagent ${options.agent} report (run ${options.runId}${request}):\n${sanitizeText(options.content)}`;
 }
 
 /** Recover the report body from the model-facing notification text. */

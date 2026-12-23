@@ -991,8 +991,8 @@ async function runSingleAgent({
       if (managedRun) {
         reportServer = await createReportServer({
           runId: managedRun.runId,
-          onReport: async ({ message }) =>
-            (await managedRun.report(message))
+          onReport: async ({ message, needsReply }) =>
+            (await managedRun.report(message, { needsReply }))
               ? { accepted: true }
               : { accepted: false, reason: "Report rejected or limit reached." },
         });
@@ -1749,6 +1749,7 @@ export default function (pi: ExtensionAPI) {
               agent: event.agent,
               runId: event.runId,
               content: event.content,
+              needsReply: event.needsReply,
             });
           } else if (notificationRun) {
             const counts = manager?.countRuns(owner) ?? { active: 0, completed: 0, failed: 0 };
@@ -1788,7 +1789,11 @@ export default function (pi: ExtensionAPI) {
                       agent: event.agent,
                     },
             },
-            { triggerTurn: true, deliverAs: "steer" },
+            // An ordinary report is stored for the parent's next turn instead of paying for a new one.
+            {
+              triggerTurn: event.type === "terminal" || event.needsReply,
+              deliverAs: "steer",
+            },
           );
         },
       });

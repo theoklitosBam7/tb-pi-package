@@ -79,6 +79,7 @@ describe("child reports", () => {
       runId: "run-7",
       reportId: "report-1",
       message: "Found the failing test.",
+      needsReply: false,
     });
   });
 

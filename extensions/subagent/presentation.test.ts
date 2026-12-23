@@ -4,6 +4,7 @@ import {
   formatCancelReport,
   formatLaunchReport,
   formatMissingRunCard,
+  formatReportNotification,
   formatRunState,
   formatSendReport,
   formatStatusCard,
@@ -195,6 +196,21 @@ describe("reportBody", () => {
     expect(reportBody(`Subagent scout report (run ${COMPLETED_RUN_ID}):\nBody text`)).toBe(
       "Body text",
     );
+  });
+
+  it.each([
+    [true, true],
+    [false, false],
+  ])("asks for a reply only when the report needs one: %s", (needsReply, asksForReply) => {
+    const text = formatReportNotification({
+      agent: "scout",
+      runId: COMPLETED_RUN_ID,
+      content: "Which parser should I map?",
+      needsReply,
+    });
+    expect(text.includes("agent_send")).toBe(asksForReply);
+    expect(text).toContain(COMPLETED_RUN_ID);
+    expect(reportBody(text)).toBe("Which parser should I map?");
   });
 
   it("leaves text without a notification header unchanged", () => {

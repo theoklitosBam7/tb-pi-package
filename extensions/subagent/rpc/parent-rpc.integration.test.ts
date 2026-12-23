@@ -19,7 +19,7 @@ const providerFixturePath = path.join(
   "subagent-parent-rpc-provider.mjs",
 );
 const subagentExtensionPath = path.join(repositoryRoot, "extensions", "subagent", "index.ts");
-const reportMarkers = ["rpc-report-one", "rpc-report-two", "rpc-report-three"];
+const reportMarkers = ["rpc-report-quiet", "rpc-report-one", "rpc-report-two", "rpc-report-three"];
 const finalReplyMarker = "parent-saw-all-subagent-notifications";
 const temporaryDirectories: string[] = [];
 
@@ -146,17 +146,22 @@ describe("Pi 1.5 parent and child RPC contract", () => {
       );
       expect(promptResponse).toMatchObject({ success: true, data: { disposition: "started" } });
       await rpc.waitFor((record) => record.type === "agent_settled");
+
+      const parentCallsWhileIdle = getParentModelCalls(project).length;
+      fs.writeFileSync(marker("release-" + reportMarkers[0]), "release");
+      await waitForSubagentNotification(rpc, project, "subagent-report", reportMarkers[0]);
       await waitForCondition(
         () =>
           getProviderEvents(project, "child").some(
             (event) =>
-              event.kind === "child_waiting_for_report" && event.report === reportMarkers[0],
+              event.kind === "child_waiting_for_report" && event.report === reportMarkers[1],
           ),
-        "the child to request its first report release",
+        "the child to request the release of the report that needs a reply",
       );
+      expect(getParentModelCalls(project)).toHaveLength(parentCallsWhileIdle);
 
-      fs.writeFileSync(marker("release-" + reportMarkers[0]), "release");
-      await waitForSubagentNotification(rpc, project, "subagent-report", reportMarkers[0]);
+      fs.writeFileSync(marker("release-" + reportMarkers[1]), "release");
+      await waitForSubagentNotification(rpc, project, "subagent-report", reportMarkers[1]);
       await waitForCondition(
         () =>
           getProviderEvents(project, "parent").some(
@@ -170,20 +175,20 @@ describe("Pi 1.5 parent and child RPC contract", () => {
         () =>
           getProviderEvents(project, "child").some(
             (event) =>
-              event.kind === "child_waiting_for_report" && event.report === reportMarkers[1],
+              event.kind === "child_waiting_for_report" && event.report === reportMarkers[2],
           ),
         "the child to request its second report release",
       );
-      fs.writeFileSync(marker("release-" + reportMarkers[1]), "release");
+      fs.writeFileSync(marker("release-" + reportMarkers[2]), "release");
       await waitForCondition(
         () =>
           getProviderEvents(project, "child").some(
             (event) =>
-              event.kind === "child_waiting_for_report" && event.report === reportMarkers[2],
+              event.kind === "child_waiting_for_report" && event.report === reportMarkers[3],
           ),
         "the child to request its third report release",
       );
-      fs.writeFileSync(marker("release-" + reportMarkers[2]), "release");
+      fs.writeFileSync(marker("release-" + reportMarkers[3]), "release");
       await waitForCondition(
         () =>
           getProviderEvents(project, "child").some(
@@ -195,6 +200,7 @@ describe("Pi 1.5 parent and child RPC contract", () => {
       const parentEventsWhileToolIsActive = getProviderEvents(project, "parent");
       expect(getParentModelCalls(project)).toHaveLength(parentCallsBeforeChildFinishes);
       expect(getSubagentNotifications(rpc).map((notification) => notification.customType)).toEqual([
+        "subagent-report",
         "subagent-report",
       ]);
       expect(
@@ -208,7 +214,7 @@ describe("Pi 1.5 parent and child RPC contract", () => {
         await waitForCondition(
           () =>
             getParentModelCalls(project).some((call) =>
-              getVisibleReports(call).includes(reportMarkers[1]),
+              getVisibleReports(call).includes(reportMarkers[2]),
             ),
           "the parent model to receive the second child report after its first tool call",
           5_000,
@@ -220,11 +226,11 @@ describe("Pi 1.5 parent and child RPC contract", () => {
         );
       }
       const resumedParentCall = getParentModelCalls(project).find((call) =>
-        getVisibleReports(call).includes(reportMarkers[1]),
+        getVisibleReports(call).includes(reportMarkers[2]),
       );
       if (!resumedParentCall)
         throw new Error("The parent did not receive the second child report.");
-      expect(getVisibleReports(resumedParentCall)).toContain(reportMarkers[1]);
+      expect(getVisibleReports(resumedParentCall)).toEqual(reportMarkers);
       await waitForCondition(
         () =>
           getProviderEvents(project, "parent").some(
@@ -236,7 +242,7 @@ describe("Pi 1.5 parent and child RPC contract", () => {
       const parentEventsAfterReport = getProviderEvents(project, "parent");
       const resumedCallIndex = parentEventsAfterReport.findIndex(
         (event) =>
-          event.kind === "parent_model_call" && getVisibleReports(event).includes(reportMarkers[1]),
+          event.kind === "parent_model_call" && getVisibleReports(event).includes(reportMarkers[2]),
       );
       const secondToolStartIndex = parentEventsAfterReport.findIndex(
         (event) => event.kind === "parent_tool_started" && event.call === 2,
@@ -258,8 +264,8 @@ describe("Pi 1.5 parent and child RPC contract", () => {
 
       const finalReplyRecord = await rpc.waitFor(isFinalParentReply, 25_000);
       const finalReplyIndex = rpc.records.indexOf(finalReplyRecord);
-      await waitForSubagentNotification(rpc, project, "subagent-report", reportMarkers[1]);
       await waitForSubagentNotification(rpc, project, "subagent-report", reportMarkers[2]);
+      await waitForSubagentNotification(rpc, project, "subagent-report", reportMarkers[3]);
       const terminalNotification = await waitForSubagentNotification(
         rpc,
         project,
@@ -294,6 +300,7 @@ describe("Pi 1.5 parent and child RPC contract", () => {
 
       expect(receivedMarkers).toEqual(reportMarkers);
       expect(notifications.map((notification) => notification.customType)).toEqual([
+        "subagent-report",
         "subagent-report",
         "subagent-report",
         "subagent-report",
