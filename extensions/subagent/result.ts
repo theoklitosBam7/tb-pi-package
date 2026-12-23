@@ -12,36 +12,6 @@ import {
 } from "./presentation.js";
 import { getSubagentThinkingLabel, type SubagentThinkingLevel } from "./agents/agents.js";
 
-interface AbortableProcess {
-  kill(signal: NodeJS.Signals): boolean;
-}
-
-export function installAbortHandler(options: {
-  signal: AbortSignal;
-  process: AbortableProcess;
-  isClosed: () => boolean;
-  timeoutMs?: number;
-  onAbort?: () => void;
-}): () => void {
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  const timeoutMs = options.timeoutMs ?? 5000;
-  const abort = () => {
-    options.onAbort?.();
-    options.process.kill("SIGTERM");
-    timeout = setTimeout(() => {
-      if (!options.isClosed()) options.process.kill("SIGKILL");
-    }, timeoutMs);
-  };
-
-  if (options.signal.aborted) abort();
-  else options.signal.addEventListener("abort", abort, { once: true });
-
-  return () => {
-    if (timeout !== undefined) clearTimeout(timeout);
-    options.signal.removeEventListener("abort", abort);
-  };
-}
-
 export interface UsageStats extends UsageTotalsWithTurns {
   contextTokens: number;
 }

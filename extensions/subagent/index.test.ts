@@ -28,7 +28,6 @@ import {
   getFinalOutput,
   getResultOutput,
   getResultStatus,
-  installAbortHandler,
   isCompletedResult,
   type ResultThinking,
   type SingleResult,
@@ -2262,53 +2261,67 @@ setTimeout(() => process.exit(0), 12000);`,
     10_000,
   );
 
-  it("returns an aborted result when the parent aborts before the watchdog deadline and the child stays open", async () => {
-    vi.useFakeTimers();
-    const project = createPersistenceTestProject(
-      "watchdog-abort-race-",
-      "---\nname: worker\ndescription: Test worker\n---\n",
-    );
-    const child = createPersistenceTestChild();
-    vi.mocked(spawn).mockReturnValue(child as never);
-    const tools = registerPersistenceTestTools();
-    const controller = new AbortController();
-    const abortTimer = setTimeout(() => controller.abort(), 100);
-
-    try {
-      const startedAt = Date.now();
-      const execution = tools.agent.execute(
-        "call-watchdog-abort-race",
-        {
-          agent: "worker",
-          task: "Abort before the idle deadline",
-          agentScope: "project",
-          confirmProjectAgents: false,
-          watchdog: { idleSeconds: 1, toolSeconds: null, taskSeconds: null },
-        },
-        controller.signal,
-        undefined,
-        {
-          cwd: project,
-          hasUI: false,
-          sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
-        },
+  it.each([
+    { childState: "stays open", closes: false, signals: [["SIGTERM"], ["SIGKILL"]] },
+    { childState: "closes after SIGTERM", closes: true, signals: [["SIGTERM"]] },
+  ])(
+    "returns an aborted result when the parent aborts before the watchdog deadline and the child $childState",
+    async ({ closes, signals }) => {
+      vi.useFakeTimers();
+      const project = createPersistenceTestProject(
+        "watchdog-abort-race-",
+        "---\nname: worker\ndescription: Test worker\n---\n",
       );
+      const child = createPersistenceTestChild();
+      child.kill.mockImplementation(() => {
+        if (closes) queueMicrotask(() => child.emit("close", null, "SIGTERM"));
+      });
+      vi.mocked(spawn).mockReturnValue(child as never);
+      const tools = registerPersistenceTestTools();
+      const controller = new AbortController();
+      const abortTimer = setTimeout(() => controller.abort(), 100);
 
-      await vi.advanceTimersByTimeAsync(0);
-      await vi.advanceTimersByTimeAsync(6_100);
-      const result = await execution;
+      try {
+        const startedAt = Date.now();
+        const execution = tools.agent.execute(
+          "call-watchdog-abort-race",
+          {
+            agent: "worker",
+            task: "Abort before the idle deadline",
+            agentScope: "project",
+            confirmProjectAgents: false,
+            watchdog: { idleSeconds: 1, toolSeconds: null, taskSeconds: null },
+          },
+          controller.signal,
+          undefined,
+          {
+            cwd: project,
+            hasUI: false,
+            sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
+          },
+        );
 
-      expect(Date.now() - startedAt).toBeLessThan(8_000);
-      expect(result.details.results[0].stopReason).toBe("aborted");
-      expect(result.details.results[0].termination).toEqual({ kind: "abort", cleanup: "unknown" });
-    } finally {
-      vi.useRealTimers();
-      clearTimeout(abortTimer);
-      vi.mocked(spawn).mockReset();
-      vi.unstubAllEnvs();
-      fs.rmSync(project, { recursive: true, force: true });
-    }
-  }, 9_000);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(6_100);
+        const result = await execution;
+
+        expect(Date.now() - startedAt).toBeLessThan(8_000);
+        expect(result.details.results[0].stopReason).toBe("aborted");
+        expect(result.details.results[0].termination).toEqual({
+          kind: "abort",
+          cleanup: "unknown",
+        });
+        expect(child.kill.mock.calls).toEqual(signals);
+      } finally {
+        vi.useRealTimers();
+        clearTimeout(abortTimer);
+        vi.mocked(spawn).mockReset();
+        vi.unstubAllEnvs();
+        fs.rmSync(project, { recursive: true, force: true });
+      }
+    },
+    9_000,
+  );
 
   it.runIf(process.platform !== "win32")(
     "keeps the timeout result and bounds cleanup when signals fail and abort arrives later",
@@ -4665,66 +4678,6 @@ describe("nested usage persistence", () => {
     expect(result.details?.results[0].model).toBe("test/fallback");
     fs.rmSync(project, { recursive: true, force: true });
     vi.mocked(spawn).mockReset();
-  });
-});
-
-describe("installAbortHandler", () => {
-  it("escalates from SIGTERM to SIGKILL when the child has not closed", () => {
-    vi.useFakeTimers();
-    try {
-      const controller = new AbortController();
-      const signals: NodeJS.Signals[] = [];
-      let closed = false;
-      const cleanup = installAbortHandler({
-        signal: controller.signal,
-        process: {
-          kill(signal: NodeJS.Signals) {
-            signals.push(signal);
-            return true;
-          },
-        },
-        isClosed: () => closed,
-        timeoutMs: 5000,
-      });
-
-      controller.abort();
-      expect(signals).toEqual(["SIGTERM"]);
-      vi.advanceTimersByTime(4999);
-      expect(signals).toEqual(["SIGTERM"]);
-      vi.advanceTimersByTime(1);
-      expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
-      cleanup();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("does not escalate after the child closes", () => {
-    vi.useFakeTimers();
-    try {
-      const controller = new AbortController();
-      const signals: NodeJS.Signals[] = [];
-      let closed = false;
-      const cleanup = installAbortHandler({
-        signal: controller.signal,
-        process: {
-          kill(signal: NodeJS.Signals) {
-            signals.push(signal);
-            return true;
-          },
-        },
-        isClosed: () => closed,
-        timeoutMs: 5000,
-      });
-
-      controller.abort();
-      closed = true;
-      vi.advanceTimersByTime(5000);
-      expect(signals).toEqual(["SIGTERM"]);
-      cleanup();
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });
 

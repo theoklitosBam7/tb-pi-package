@@ -12,18 +12,15 @@
  * Uses JSON mode to capture structured output from agents.
  */
 
-import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import {
   type ExtensionAPI,
   type ExtensionContext,
   getMarkdownTheme,
-  getPackageDir,
   type Theme,
   withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
@@ -36,6 +33,12 @@ import {
   Text,
   visibleWidth,
 } from "@earendil-works/pi-tui";
+import {
+  CHILD_STOP_TIMEOUT_MS,
+  type ChildActivity,
+  runChildProcess,
+  type WatchdogConfig,
+} from "./child-process.js";
 import { createInspectionPublisher } from "./inspection/inspection-publisher.js";
 import { isRecord } from "./is-record.js";
 import { Type } from "typebox";
@@ -81,7 +84,6 @@ import {
   getFinalOutput,
   getResultOutput,
   getResultStatus,
-  installAbortHandler,
   isCompletedResult,
   type ResultThinking,
   type SingleResult,
@@ -89,7 +91,6 @@ import {
   type WatchdogTermination,
   writeResultArtifact,
 } from "./result.js";
-import { createRpcPeer, type RpcPeer } from "./rpc/rpc-peer.js";
 import { createReportServer, getReportExtensionPath, type ReportServer } from "./report.js";
 import {
   formatCancelReport,
@@ -184,17 +185,8 @@ function resolveAgent(
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
 const COLLAPSED_ITEM_COUNT = 10;
-const WATCHDOG_CLEANUP_GRACE_MS = 5_000;
-const WATCHDOG_CLOSE_WAIT_MS = 1_000;
-// The run manager must outwait the runner's full stop bound plus a margin.
-const WATCHDOG_CLEANUP_TIMEOUT_MS = WATCHDOG_CLEANUP_GRACE_MS + WATCHDOG_CLOSE_WAIT_MS + 1_000;
 const MAX_WATCHDOG_SECONDS = 2_147_483;
 const DEFAULT_WATCHDOG = { idleSeconds: 300, toolSeconds: 600, taskSeconds: 1800 } as const;
-type WatchdogConfig = {
-  idleSeconds: number | null;
-  toolSeconds: number | null;
-  taskSeconds: number | null;
-};
 
 function stringEnumSchema<const Values extends Record<string, string>>(
   values: Values,
@@ -642,33 +634,6 @@ async function writePromptToTempFile(
   }
 }
 
-function getPiInvocation(args: string[]): { command: string; args: string[] } {
-  const packageDir = getPackageDir();
-  const cliScript = path.join(packageDir, "dist", "cli.js");
-  const bundledCliScript = path.join(packageDir, "dist", "bundle", "cli.js");
-  const sourceCliScript = path.join(packageDir, "src", "cli.ts");
-  const currentScript = process.argv[1];
-  if (currentScript && fs.existsSync(currentScript)) {
-    const resolvedScript = fs.realpathSync(currentScript);
-    const isPiCli = [cliScript, bundledCliScript, sourceCliScript].some(
-      (candidate) => fs.existsSync(candidate) && fs.realpathSync(candidate) === resolvedScript,
-    );
-    if (isPiCli) return { command: process.execPath, args: [currentScript, ...args] };
-  }
-
-  const execName = path.basename(process.execPath).toLowerCase();
-  const isGenericRuntime = /^(node|bun)(\.exe)?$/.test(execName);
-  if (!isGenericRuntime) {
-    return { command: process.execPath, args };
-  }
-
-  if (fs.existsSync(cliScript)) {
-    return { command: process.execPath, args: [cliScript, ...args] };
-  }
-
-  return { command: "pi", args };
-}
-
 export function buildSubagentArgs(options: {
   model?: string;
   thinking?: SubagentThinkingLevel;
@@ -705,10 +670,6 @@ function formatWatchdogSummary(termination: WatchdogTermination): string {
     `progress age: ${termination.lastProgressAgeSeconds}s${activeTool}; ` +
     `cleanup: ${termination.cleanup}.`
   );
-}
-
-function sanitizeWatchdogToolName(name: string): string {
-  return /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(name) ? name : "redacted";
 }
 
 function createModelErrorMatcher() {
@@ -982,6 +943,124 @@ async function runSingleAgent({
       }
     };
 
+    const startedMessages = new Map<string, number>();
+    const captureDispatch = (message: unknown) => {
+      if (
+        !message ||
+        typeof message !== "object" ||
+        !("role" in message) ||
+        message.role !== "assistant" ||
+        !("provider" in message) ||
+        typeof message.provider !== "string" ||
+        !message.provider ||
+        !("model" in message) ||
+        typeof message.model !== "string" ||
+        !message.model
+      )
+        return;
+      const identity = `${message.provider}/${message.model}`;
+      if (!modelProvenance.dispatch.includes(identity)) {
+        modelProvenance.dispatch.push(identity);
+        inspectorRun?.setModelProvenance(modelProvenance);
+      }
+    };
+
+    const handleEvent = (event: any, activity: ChildActivity) => {
+      if (event.type === "message_start") {
+        captureDispatch(event.message);
+        const messageKey = getMessageLifecycleKey(event.message, true);
+        if (messageKey) {
+          startedMessages.set(messageKey, (startedMessages.get(messageKey) ?? 0) + 1);
+        }
+        if (event.message?.role === "assistant" && messageKey) {
+          inspectorRun?.messageStart(getInspectorMessageText(event.message));
+        }
+      }
+
+      if (event.type === "message_update" && event.assistantMessageEvent) {
+        const assistantEvent = event.assistantMessageEvent;
+        if (
+          (assistantEvent.type === "text_delta" || assistantEvent.type === "thinking_delta") &&
+          typeof assistantEvent.delta === "string" &&
+          assistantEvent.delta.length > 0
+        ) {
+          activity.progress();
+        }
+        if (assistantEvent.type === "text_delta" && typeof assistantEvent.delta === "string") {
+          inspectorRun?.appendText(assistantEvent.delta);
+        }
+      }
+
+      if (
+        event.type === "tool_execution_start" &&
+        typeof event.toolCallId === "string" &&
+        event.toolCallId.length > 0 &&
+        typeof event.toolName === "string" &&
+        event.toolName.length > 0 &&
+        activity.toolStarted(event.toolCallId, event.toolName)
+      ) {
+        inspectorRun?.toolStart(event.toolCallId, event.toolName, event.args ?? {});
+      }
+
+      if (event.type === "tool_execution_update" && event.toolCallId) {
+        const update = getInspectorText(event.partialResult);
+        activity.toolUpdated(event.toolCallId, update);
+        inspectorRun?.toolUpdate(event.toolCallId, update);
+      }
+
+      if (event.type === "tool_execution_end" && event.toolCallId) {
+        activity.toolEnded(event.toolCallId);
+        inspectorRun?.toolEnd(
+          event.toolCallId,
+          getInspectorText(event.result),
+          Boolean(event.isError),
+        );
+      }
+
+      if (event.type === "message_end") {
+        const messageKey = getMessageLifecycleKey(event.message);
+        const startedCount = messageKey ? (startedMessages.get(messageKey) ?? 0) : 0;
+        if (!messageKey || startedCount === 0) return;
+        if (startedCount === 1) startedMessages.delete(messageKey);
+        else startedMessages.set(messageKey, startedCount - 1);
+
+        const msg = event.message as Message;
+        captureDispatch(msg);
+        activity.progress();
+        captureNestedUsage(msg);
+        currentResult.messages.push(msg);
+
+        if (msg.role === "assistant") {
+          inspectorRun?.messageEnd(getInspectorMessageText(msg));
+          if (
+            typeof msg.responseModel === "string" &&
+            msg.responseModel &&
+            !modelProvenance.response.includes(msg.responseModel)
+          ) {
+            modelProvenance.response.push(msg.responseModel);
+            inspectorRun?.setModelProvenance(modelProvenance);
+          }
+          currentResult.usage.turns++;
+          const usage = msg.usage;
+          if (usage) {
+            currentResult.usage.input += usage.input || 0;
+            currentResult.usage.output += usage.output || 0;
+            currentResult.usage.cacheRead += usage.cacheRead || 0;
+            currentResult.usage.cacheWrite += usage.cacheWrite || 0;
+            currentResult.usage.cost += usage.cost?.total || 0;
+            currentResult.usage.contextTokens = usage.totalTokens || 0;
+          }
+          if (!currentResult.model && msg.model) {
+            currentResult.model = msg.model;
+            inspectorRun?.setModel(msg.model);
+          }
+          if (msg.stopReason) currentResult.stopReason = msg.stopReason;
+          if (msg.errorMessage) currentResult.errorMessage = msg.errorMessage;
+        }
+        emitUpdate();
+      }
+    };
+
     try {
       if (resolvedOptions.systemPrompt.trim()) {
         const tmp = await writePromptToTempFile(agent.name, resolvedOptions.systemPrompt);
@@ -1020,439 +1099,42 @@ async function runSingleAgent({
         ];
       }
       inspectorRun?.setModel(model);
-      let wasAborted = false;
 
       if (runAbortController.signal.aborted) {
         markResultAborted(currentResult);
         return currentResult;
       }
 
-      let watchdogTermination: WatchdogTermination | undefined;
-      const exitCode = await new Promise<number>((resolve) => {
-        const invocation = getPiInvocation(args);
-        modelProvenance.attempted.push(model ?? null);
-        inspectorRun?.setModelProvenance(modelProvenance);
-        const childEnv = { ...process.env };
-        delete childEnv.SUBAGENT_REPORT_SOCKET;
-        delete childEnv.SUBAGENT_REPORT_TOKEN;
-        delete childEnv.SUBAGENT_REPORT_RUN_ID;
-        if (reportServer)
-          Object.assign(childEnv, reportServer.environment, { SUBAGENT_MANAGED_CHILD: "1" });
-        const proc = spawn(invocation.command, invocation.args, {
-          cwd: cwd ?? defaultCwd,
-          shell: false,
-          stdio: [managedRun ? "pipe" : "ignore", "pipe", "pipe"],
-          detached: process.platform !== "win32",
-          env: childEnv,
-        });
-        let rpcPeer: RpcPeer | undefined;
-        let rpcSettled = false;
-        let rpcFailed = false;
-        let unregisterControl: (() => void) | undefined;
-        let buffer = "";
-        let discardingLine = false;
-        let stdoutTruncated = false;
-        const stdoutDecoder = new StringDecoder("utf8");
-        const stderrDecoder = new StringDecoder("utf8");
-        let stderrTruncated = false;
-        let closed = false;
-        let directChildExited = false;
-        let cleanupAbort = () => {};
-        const runStartedAt = performance.now();
-        let lastProgressAt = runStartedAt;
-        const activeTools = new Map<string, { name: string; startedAt: number; update: string }>();
-        const startedMessages = new Map<string, number>();
-        let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
-        let escalationTimer: ReturnType<typeof setTimeout> | undefined;
-        let boundedCloseTimer: ReturnType<typeof setTimeout> | undefined;
-        let finishRun: ((exitCode: number) => void) | undefined;
-        const now = () => performance.now();
-        const sendCleanupSignal = (signalName: NodeJS.Signals) => {
-          if (closed || directChildExited) return;
-          if (process.platform !== "win32" && typeof proc.pid === "number" && proc.pid > 0) {
-            try {
-              process.kill(-proc.pid, signalName);
-              return;
-            } catch {
-              // Fall back to the ChildProcess handle, which identifies this child.
-            }
-          }
-          try {
-            proc.kill(signalName);
-          } catch {
-            // Cleanup remains unknown when the operating system rejects a signal.
-          }
-        };
-        const recordProgress = () => {
-          if (watchdogTermination) return;
-          lastProgressAt = now();
-          scheduleWatchdog();
-        };
-        const scheduleWatchdog = () => {
-          if (watchdogTermination) return;
-          if (watchdogTimer !== undefined) clearTimeout(watchdogTimer);
-          const currentTime = now();
-          const deadlines: Array<{
-            deadline: WatchdogTermination["deadline"];
-            dueAt: number;
-            limitSeconds: number;
-            toolId?: string;
-          }> = [];
-          if (watchdog.idleSeconds !== null)
-            deadlines.push({
-              deadline: "idle",
-              dueAt: lastProgressAt + watchdog.idleSeconds * 1000,
-              limitSeconds: watchdog.idleSeconds,
-            });
-          if (watchdog.taskSeconds !== null)
-            deadlines.push({
-              deadline: "task",
-              dueAt: taskStartedAt + watchdog.taskSeconds * 1000,
-              limitSeconds: watchdog.taskSeconds,
-            });
-          if (watchdog.toolSeconds !== null) {
-            for (const [toolId, tool] of activeTools)
-              deadlines.push({
-                deadline: "tool",
-                dueAt: tool.startedAt + watchdog.toolSeconds * 1000,
-                limitSeconds: watchdog.toolSeconds,
-                toolId,
-              });
-          }
-          if (deadlines.length === 0) return;
-          const priority = { task: 0, tool: 1, idle: 2 };
-          deadlines.sort(
-            (a, b) => a.dueAt - b.dueAt || priority[a.deadline] - priority[b.deadline],
-          );
-          const next = deadlines[0];
-          watchdogTimer = setTimeout(
-            () => {
-              const expiredAt = now();
-              const expired = deadlines.find((deadline) => deadline.dueAt <= expiredAt);
-              if (closed || runAbortController.signal.aborted) return;
-              if (!expired) return scheduleWatchdog();
-              const active = expired.toolId
-                ? activeTools.get(expired.toolId)
-                : activeTools.values().next().value;
-              watchdogTermination = {
-                kind: "watchdog",
-                deadline: expired.deadline,
-                limitSeconds: expired.limitSeconds,
-                elapsedSeconds: Math.max(0, Math.round((expiredAt - runStartedAt) / 1000)),
-                ...(active
-                  ? {
-                      activeTool: sanitizeWatchdogToolName(active.name),
-                      toolElapsedSeconds: Math.max(
-                        0,
-                        Math.round((expiredAt - active.startedAt) / 1000),
-                      ),
-                    }
-                  : {}),
-                lastProgressAgeSeconds: Math.max(
-                  0,
-                  Math.round((expiredAt - lastProgressAt) / 1000),
-                ),
-                cleanup: "unknown",
-              };
-              sendCleanupSignal("SIGTERM");
-              escalationTimer = setTimeout(() => {
-                if (!closed && !directChildExited) sendCleanupSignal("SIGKILL");
-                boundedCloseTimer = setTimeout(() => finishRun?.(1), WATCHDOG_CLOSE_WAIT_MS);
-              }, WATCHDOG_CLEANUP_GRACE_MS);
-            },
-            Math.max(0, next.dueAt - currentTime),
-          );
-        };
-        scheduleWatchdog();
-
-        const captureDispatch = (message: unknown) => {
-          if (
-            !message ||
-            typeof message !== "object" ||
-            !("role" in message) ||
-            message.role !== "assistant" ||
-            !("provider" in message) ||
-            typeof message.provider !== "string" ||
-            !message.provider ||
-            !("model" in message) ||
-            typeof message.model !== "string" ||
-            !message.model
-          )
-            return;
-          const identity = `${message.provider}/${message.model}`;
-          if (!modelProvenance.dispatch.includes(identity)) {
-            modelProvenance.dispatch.push(identity);
-            inspectorRun?.setModelProvenance(modelProvenance);
-          }
-        };
-
-        const processLine = (line: string) => {
-          if (!line.trim()) return;
-          let event: any;
-          try {
-            event = JSON.parse(line);
-          } catch {
-            return;
-          }
-
-          if (!event || typeof event !== "object" || Array.isArray(event)) return;
-          if (rpcPeer?.acceptLine(event) === "consumed") return;
-
-          if (event.type === "message_start") {
-            captureDispatch(event.message);
-            const messageKey = getMessageLifecycleKey(event.message, true);
-            if (messageKey) {
-              startedMessages.set(messageKey, (startedMessages.get(messageKey) ?? 0) + 1);
-            }
-            if (event.message?.role === "assistant" && messageKey) {
-              inspectorRun?.messageStart(getInspectorMessageText(event.message));
-            }
-          }
-
-          if (event.type === "message_update" && event.assistantMessageEvent) {
-            const assistantEvent = event.assistantMessageEvent;
-            if (
-              (assistantEvent.type === "text_delta" || assistantEvent.type === "thinking_delta") &&
-              typeof assistantEvent.delta === "string" &&
-              assistantEvent.delta.length > 0
-            ) {
-              recordProgress();
-            }
-            if (assistantEvent.type === "text_delta" && typeof assistantEvent.delta === "string") {
-              inspectorRun?.appendText(assistantEvent.delta);
-            }
-          }
-
-          if (
-            event.type === "tool_execution_start" &&
-            typeof event.toolCallId === "string" &&
-            event.toolCallId.length > 0 &&
-            typeof event.toolName === "string" &&
-            event.toolName.length > 0 &&
-            !activeTools.has(event.toolCallId)
-          ) {
-            activeTools.set(event.toolCallId, {
-              name: event.toolName,
-              startedAt: now(),
-              update: "",
-            });
-            recordProgress();
-            inspectorRun?.toolStart(event.toolCallId, event.toolName, event.args ?? {});
-          }
-
-          if (event.type === "tool_execution_update" && event.toolCallId) {
-            const tool = activeTools.get(event.toolCallId);
-            const update = getInspectorText(event.partialResult);
-            const boundedUpdate = update.slice(-8_000);
-            if (tool && boundedUpdate && boundedUpdate !== tool.update) {
-              tool.update = boundedUpdate;
-              recordProgress();
-            }
-            inspectorRun?.toolUpdate(event.toolCallId, update);
-          }
-
-          if (event.type === "tool_execution_end" && event.toolCallId) {
-            const matchedTool = activeTools.delete(event.toolCallId);
-            if (matchedTool) recordProgress();
-            inspectorRun?.toolEnd(
-              event.toolCallId,
-              getInspectorText(event.result),
-              Boolean(event.isError),
-            );
-          }
-
-          if (event.type === "message_end") {
-            const messageKey = getMessageLifecycleKey(event.message);
-            const startedCount = messageKey ? (startedMessages.get(messageKey) ?? 0) : 0;
-            if (!messageKey || startedCount === 0) return;
-            if (startedCount === 1) startedMessages.delete(messageKey);
-            else startedMessages.set(messageKey, startedCount - 1);
-
-            const msg = event.message as Message;
-            captureDispatch(msg);
-            recordProgress();
-            captureNestedUsage(msg);
-            currentResult.messages.push(msg);
-
-            if (msg.role === "assistant") {
-              inspectorRun?.messageEnd(getInspectorMessageText(msg));
-              if (
-                typeof msg.responseModel === "string" &&
-                msg.responseModel &&
-                !modelProvenance.response.includes(msg.responseModel)
-              ) {
-                modelProvenance.response.push(msg.responseModel);
-                inspectorRun?.setModelProvenance(modelProvenance);
+      modelProvenance.attempted.push(model ?? null);
+      inspectorRun?.setModelProvenance(modelProvenance);
+      const { exitCode, termination } = await runChildProcess({
+        args,
+        cwd: cwd ?? defaultCwd,
+        signal: runAbortController.signal,
+        watchdog,
+        taskStartedAt,
+        rpc:
+          managedRun && reportServer
+            ? {
+                prompt: `Task: ${task}`,
+                environment: reportServer.environment,
+                registerControl: (handler) => managedRun.registerControl(handler),
               }
-              currentResult.usage.turns++;
-              const usage = msg.usage;
-              if (usage) {
-                currentResult.usage.input += usage.input || 0;
-                currentResult.usage.output += usage.output || 0;
-                currentResult.usage.cacheRead += usage.cacheRead || 0;
-                currentResult.usage.cacheWrite += usage.cacheWrite || 0;
-                currentResult.usage.cost += usage.cost?.total || 0;
-                currentResult.usage.contextTokens = usage.totalTokens || 0;
-              }
-              if (!currentResult.model && msg.model) {
-                currentResult.model = msg.model;
-                inspectorRun?.setModel(msg.model);
-              }
-              if (msg.stopReason) currentResult.stopReason = msg.stopReason;
-              if (msg.errorMessage) currentResult.errorMessage = msg.errorMessage;
-            }
-            emitUpdate();
-          }
-        };
-
-        const consumeStdout = (text: string) => {
-          let offset = 0;
-          while (offset < text.length) {
-            const newline = text.indexOf("\n", offset);
-            const end = newline === -1 ? text.length : newline;
-            if (!discardingLine) {
-              if (buffer.length + end - offset > 1024 * 1024) {
-                buffer = "";
-                discardingLine = true;
-                stdoutTruncated = true;
-              } else {
-                buffer += text.slice(offset, end);
-              }
-            }
-            if (newline === -1) break;
-            if (!discardingLine) processLine(buffer);
-            buffer = "";
-            discardingLine = false;
-            offset = newline + 1;
-          }
-        };
-        proc.stdout?.on("data", (data) => {
-          if (closed) return;
-          consumeStdout(typeof data === "string" ? data : stdoutDecoder.write(data));
-        });
-
-        const consumeStderr = (text: string) => {
-          modelErrorMatcher.consume(text);
-          if (stderrTruncated) return;
-          const remaining = 64 * 1024 - currentResult.stderr.length;
-          if (text.length <= remaining) {
-            currentResult.stderr += text;
-            return;
-          }
-          let prefix = text.slice(0, remaining);
-          if (prefix.length > 0 && /[\uD800-\uDBFF]/.test(prefix[prefix.length - 1])) {
-            prefix = prefix.slice(0, -1);
-          }
-          currentResult.stderr += prefix;
-          stderrTruncated = true;
-        };
-        proc.stderr?.on("data", (data) => {
-          if (!closed) {
-            consumeStderr(typeof data === "string" ? data : stderrDecoder.write(data));
-          }
-        });
-
-        const finish = (exitCode: number) => {
-          if (closed) return;
-          closed = true;
-          if (watchdogTimer !== undefined) clearTimeout(watchdogTimer);
-          if (escalationTimer !== undefined) clearTimeout(escalationTimer);
-          if (boundedCloseTimer !== undefined) clearTimeout(boundedCloseTimer);
-          cleanupAbort();
-          unregisterControl?.();
-          rpcPeer?.close();
-          consumeStderr(stderrDecoder.end());
-          if (stderrTruncated) currentResult.stderr += "\n[stderr truncated]";
-          if (stdoutTruncated) currentResult.stderr += "\n[stdout line truncated]";
-          resolve(exitCode);
-        };
-        finishRun = finish;
-
-        proc.on("exit", () => {
-          directChildExited = true;
-        });
-
-        proc.on("close", (code, signalName) => {
-          if (closed) return;
-          consumeStdout(stdoutDecoder.end());
-          if (!discardingLine && buffer.trim()) processLine(buffer);
-          if (managedRun && (!rpcSettled || rpcFailed) && !wasAborted && !watchdogTermination) {
-            currentResult.stderr += "\nRPC child exited before settlement.";
-            finish(1);
-          } else finish(signalName ? 1 : (code ?? 1));
-        });
-
-        proc.on("error", () => {
-          directChildExited = true;
-          finish(1);
-        });
-
-        cleanupAbort = installAbortHandler({
-          signal: runAbortController.signal,
-          process: {
-            kill: (signalName) => {
-              if (!watchdogTermination) sendCleanupSignal(signalName);
-              return true;
-            },
-          },
-          isClosed: () => closed || !!watchdogTermination,
-          onAbort: () => {
-            if (watchdogTermination) return;
-            wasAborted = true;
-            if (watchdogTimer !== undefined) clearTimeout(watchdogTimer);
-            boundedCloseTimer = setTimeout(
-              () => finishRun?.(1),
-              WATCHDOG_CLEANUP_GRACE_MS + WATCHDOG_CLOSE_WAIT_MS,
-            );
-          },
-        });
-        if (managedRun && proc.stdin) {
-          rpcPeer = createRpcPeer({ stdin: proc.stdin, commandTimeoutMs: 10_000 });
-          unregisterControl = managedRun.registerControl(async (message) => {
-            if (!rpcPeer) throw new Error("RPC child is unavailable.");
-            await rpcPeer.send({ type: message.mode, message: message.content });
-          });
-          const failRpc = (error: unknown) => {
-            if (closed || wasAborted || watchdogTermination) return;
-            if (rpcFailed) return;
-            rpcFailed = true;
-            currentResult.stderr += `\nRPC error: ${error instanceof Error ? error.message : String(error)}`;
-            sendCleanupSignal("SIGTERM");
-            escalationTimer = setTimeout(() => {
-              if (!closed && !directChildExited) sendCleanupSignal("SIGKILL");
-              boundedCloseTimer = setTimeout(() => finishRun?.(1), WATCHDOG_CLOSE_WAIT_MS);
-            }, WATCHDOG_CLEANUP_GRACE_MS);
-          };
-          void rpcPeer
-            .waitForSettled()
-            .then(() => {
-              rpcSettled = true;
-              proc.stdin?.end();
-              boundedCloseTimer = setTimeout(
-                () => failRpc(new Error("RPC child did not exit after settlement.")),
-                WATCHDOG_CLEANUP_GRACE_MS,
-              );
-            })
-            .catch(failRpc);
-          void rpcPeer
-            .send({ type: "prompt", message: `Task: ${task}` })
-            .then((response) => {
-              if (isRecord(response.data) && response.data.disposition === "handled") {
-                failRpc(new Error("RPC prompt was handled without starting a run."));
-              }
-            })
-            .catch(failRpc);
-        }
+            : undefined,
+        onEvent: handleEvent,
+        onStderr: (text) => modelErrorMatcher.consume(text),
+        appendStderr: (text) => {
+          currentResult.stderr += text;
+        },
       });
 
       currentResult.exitCode = exitCode;
-      if (watchdogTermination) {
-        currentResult.termination = watchdogTermination;
+      if (termination) currentResult.termination = termination;
+      if (termination?.kind === "watchdog") {
         currentResult.exitCode = 1;
-        currentResult.errorMessage = formatWatchdogSummary(watchdogTermination);
+        currentResult.errorMessage = formatWatchdogSummary(termination);
         currentResult.stderr = "";
-      } else if (wasAborted) {
-        currentResult.termination = { kind: "abort", cleanup: "unknown" };
+      } else if (termination?.kind === "abort") {
         markResultAborted(currentResult);
       }
       return currentResult;
@@ -1729,7 +1411,8 @@ export default function (pi: ExtensionAPI) {
     if (!manager) {
       manager = createRunManager({
         ...owner,
-        cleanupTimeoutMs: WATCHDOG_CLEANUP_TIMEOUT_MS,
+        // The run manager must outwait the full stop sequence of a child.
+        cleanupTimeoutMs: CHILD_STOP_TIMEOUT_MS,
         onNotification: (event) => {
           if (generation !== owner.generation) return;
           if (event.type === "terminal") {
