@@ -389,6 +389,20 @@ describe("formatTerminalReport", () => {
     expect(text).toContain("Other runs: 3 active, 11 completed");
   });
 
+  it("includes a completed report and points to the artifact when it is too long", () => {
+    const otherRuns = { active: 0, completed: 0, failed: 0 };
+    const run = toRunSummary(completedRun());
+
+    expect(formatTerminalReport({ run, otherRuns, report: "All checks pass." })).toContain(
+      "<subagent_report>\nAll checks pass.\n</subagent_report>",
+    );
+
+    const long = formatTerminalReport({ run, otherRuns, report: "x".repeat(16_001) });
+    expect(long).not.toContain("xxx");
+    expect(long).toContain("Read the artifact before continuing.");
+    expect(long).toContain("Documentation phase 7 is complete.");
+  });
+
   it("omits the other-run line when the run is the only one", () => {
     const text = formatTerminalReport({
       run: toRunSummary(completedRun()),

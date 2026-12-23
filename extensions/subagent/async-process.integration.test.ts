@@ -383,6 +383,16 @@ describe("asynchronous subagent process integration", () => {
         expect(typeof aRunId).toBe("string");
         expect(typeof bRunId).toBe("string");
         await vi.waitFor(() => {
+          const terminal = notifications.find(
+            (notification) =>
+              notification.customType === "subagent-result" &&
+              notification.details.runId === aRunId,
+          );
+          expect(terminal?.content).toContain(
+            "<subagent_report>\nA completed while B was active.\n</subagent_report>",
+          );
+        });
+        await vi.waitFor(() => {
           expect(fs.existsSync(aReadyPath)).toBe(true);
           expect(fs.existsSync(bReadyPath)).toBe(true);
         });

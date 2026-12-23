@@ -10,6 +10,8 @@ export type RunState =
 export interface RunResult {
   status?: "completed" | "failed" | "aborted" | "timed-out";
   artifactPath?: string;
+  /** Text for the terminal notification. The artifact keeps the permanent copy. */
+  report?: string;
   error?: string;
   value?: unknown;
 }

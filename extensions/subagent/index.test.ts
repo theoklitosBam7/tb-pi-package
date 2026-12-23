@@ -138,6 +138,34 @@ describe("artifact summaries", () => {
     );
   });
 
+  it("includes a completed report and its artifact path", () => {
+    expect(
+      formatSingleSummary({ exitCode: 0 }, "/sessions/run/result.md", "\u001b[31mFinding\u001b[0m"),
+    ).toBe(
+      "Agent completed. Artifact: /sessions/run/result.md\n" +
+        "<subagent_report>\nFinding\n</subagent_report>",
+    );
+  });
+
+  it("points to the artifact when the report is too long or the run failed", () => {
+    const readInstruction = "Read this file before continuing: /sessions/run/result.md";
+    const longSummary = formatSingleSummary(
+      { exitCode: 0, preview: "First finding" },
+      "/sessions/run/result.md",
+      "x".repeat(16_001),
+    );
+    expect(longSummary).toContain(readInstruction);
+    expect(longSummary).toContain("First finding");
+    expect(longSummary).not.toContain("xxx");
+
+    const failedSummary = formatSingleSummary(
+      { exitCode: 1 },
+      "/sessions/run/result.md",
+      "partial output",
+    );
+    expect(failedSummary).toBe(`Agent failed. ${readInstruction}`);
+  });
+
   it("returns every chain path and marks the last produced artifact as final", () => {
     expect(
       formatChainSummary([
@@ -145,7 +173,7 @@ describe("artifact summaries", () => {
         { outputPath: "/sessions/run/step-2.md", exitCode: 1 },
       ]),
     ).toBe(
-      "Step 1 completed. Read this file before continuing: /sessions/run/step-1.md\n" +
+      "Step 1 completed. Artifact: /sessions/run/step-1.md\n" +
         "Step 2 failed (final). Read this file before continuing: /sessions/run/step-2.md",
     );
   });
@@ -184,7 +212,20 @@ describe("artifact summaries", () => {
 });
 
 describe("formatParallelSummary", () => {
-  it("returns per-task read instructions without embedding subagent output", () => {
+  it("shares one size limit between the reports of a parallel call", () => {
+    const text = formatParallelSummary([
+      { agent: "alpha", exitCode: 0, outputPath: "/run/alpha.md", report: "a".repeat(10_000) },
+      { agent: "beta", exitCode: 0, outputPath: "/run/beta.md", report: "b".repeat(10_000) },
+      { agent: "gamma", exitCode: 0, outputPath: "/run/gamma.md", report: "c".repeat(5_000) },
+    ]);
+
+    expect(text).toContain("a".repeat(10_000));
+    expect(text).not.toContain("bbb");
+    expect(text).toContain("Read this file before continuing: /run/beta.md");
+    expect(text).toContain("c".repeat(5_000));
+  });
+
+  it("returns per-task read instructions when no report is available", () => {
     const text = formatParallelSummary([
       { agent: "alpha", exitCode: 0, outputPath: "/sessions/run/alpha.md" },
       {
@@ -3428,6 +3469,107 @@ describe("subagent execution options", () => {
         },
       );
       expect(vi.mocked(spawn).mock.calls[1][1]).toContain(`Task: ${expected}`);
+    } finally {
+      vi.mocked(spawn).mockReset();
+      vi.unstubAllEnvs();
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["single", ["Report 1"], []],
+    ["parallel", ["Report 1", "Report 2"], []],
+    ["chain", ["Report 2"], ["Report 1"]],
+  ] as const)("returns completed reports in the %s tool result", async (mode, shown, omitted) => {
+    const project = createPersistenceTestProject(
+      "inline-report-",
+      "---\nname: worker\ndescription: Test worker\n---\n",
+    );
+    let runs = 0;
+    vi.mocked(spawn).mockImplementation(() => {
+      const child = createPersistenceTestChild();
+      const text = `Report ${++runs}`;
+      queueMicrotask(() => {
+        emitPersistenceTestMessage(child, {
+          role: "assistant",
+          content: [{ type: "text", text }],
+          api: "test-api",
+          provider: "test-provider",
+          model: "test-model",
+          stopReason: "stop",
+          timestamp: 1,
+        });
+        child.emit("close", 0, null);
+      });
+      return child as never;
+    });
+    const items = [
+      { agent: "worker", task: "First" },
+      { agent: "worker", task: "Second" },
+    ];
+    const request =
+      mode === "single" ? items[0] : { [mode === "parallel" ? "tasks" : "chain"]: items };
+
+    try {
+      const result = await registerPersistenceTestTools().agent.execute(
+        "inline-report",
+        { ...request, agentScope: "project", confirmProjectAgents: false },
+        undefined,
+        undefined,
+        {
+          cwd: project,
+          hasUI: false,
+          sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
+        },
+      );
+      const text = result.content[0].text;
+      for (const report of shown) {
+        expect(text).toContain(`<subagent_report>\n${report}\n</subagent_report>`);
+      }
+      for (const report of omitted) expect(text).not.toContain(report);
+      expect(text).not.toContain("Read this file before continuing");
+    } finally {
+      vi.mocked(spawn).mockReset();
+      vi.unstubAllEnvs();
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it("says when the model's token limit cut off the report", async () => {
+    const project = createPersistenceTestProject(
+      "cut-off-report-",
+      "---\nname: worker\ndescription: Test worker\n---\n",
+    );
+    const child = createPersistenceTestChild();
+    vi.mocked(spawn).mockReturnValue(child as never);
+
+    try {
+      const execution = registerPersistenceTestTools().agent.execute(
+        "cut-off-report",
+        { agent: "worker", task: "Review", agentScope: "project", confirmProjectAgents: false },
+        undefined,
+        undefined,
+        {
+          cwd: project,
+          hasUI: false,
+          sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
+        },
+      );
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+      emitPersistenceTestMessage(child, {
+        role: "assistant",
+        content: [{ type: "text", text: "Unfinished" }],
+        api: "test-api",
+        provider: "test-provider",
+        model: "test-model",
+        stopReason: "length",
+        timestamp: 1,
+      });
+      child.emit("close", 0, null);
+      const result = await execution;
+
+      expect(result.content[0].text).toContain("Unfinished");
+      expect(result.content[0].text).toContain("stopped at the model's output token limit");
     } finally {
       vi.mocked(spawn).mockReset();
       vi.unstubAllEnvs();

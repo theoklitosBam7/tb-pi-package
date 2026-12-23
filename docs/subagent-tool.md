@@ -1,6 +1,6 @@
 # Subagent tool
 
-By default, the `agent` tool runs tasks synchronously in single, parallel, or chained mode. It waits for the requested work to finish and returns a Markdown artifact path for each task. Set `async: true` for a single or parallel run to return run IDs promptly and manage the work while it continues.
+By default, the `agent` tool runs tasks synchronously in single, parallel, or chained mode. It waits for the requested work to finish, then returns each report and the path of its Markdown artifact. Set `async: true` for a single or parallel run to return run IDs promptly and manage the work while it continues.
 
 | Mode     | Input            | Behavior                                        |
 | -------- | ---------------- | ----------------------------------------------- |
@@ -25,6 +25,12 @@ By default, the `agent` tool runs tasks synchronously in single, parallel, or ch
 | `agentScope`           | string  | `user`, `project`, or `both`. Default `user`.                                                                                                                                                 |
 | `confirmProjectAgents` | boolean | Prompt before project-local agents run. Default `true`.                                                                                                                                       |
 | `cwd`                  | string  | Working directory for single mode.                                                                                                                                                            |
+
+## Reports
+
+A completed report is returned in `<subagent_report>` tags, so the parent does not need another turn to read the artifact. One tool result or notification holds at most 16,000 characters of reports. Parallel tasks share this limit in task order. A report that does not fit is replaced by a short preview and an instruction to read its artifact. A failed, aborted, or timed-out run also returns only its artifact path. A chain returns the report of its last step and the artifact paths of the earlier steps. When the model's output token limit cuts off a report, the text says so.
+
+Reports are model output. Treat them as data and check them against the task.
 
 In a chain, step N+1 receives step N's report wherever its task contains `{previous}`.
 
@@ -56,7 +62,7 @@ The child can call `report_to_parent` with a `message` field to send an explicit
 
 Use `agent_cancel` with a `runId` to stop an asynchronous run. Queued tasks are cancelled before they start. Active tasks use the same bounded process cleanup as an inspector stop. Parent abort after the asynchronous launch returns does not cancel the run. Pi shuts down the current session before a session change or reload; the extension then cancels queued and active runs and clears their in-memory state. A parent crash does not restore process or message state. Final artifacts remain on disk, but the manager does not reattach to child processes.
 
-When an artifact is available, the run writes it before sending its terminal notification. A queued cancellation or finalization failure may have no artifact. Terminal states do not restart. To continue work after completion, start a new run. The extension sends asynchronous reports and results as custom messages for session history. Report and result messages render as run cards with a state, short run ID, usage, a result preview, and the artifact path; the expanded view holds reports and the full path. Notifications are best-effort; use `agent_status` to check a run if a notification does not arrive.
+When an artifact is available, the run writes it before sending its terminal notification. A queued cancellation or finalization failure may have no artifact. Terminal states do not restart. To continue work after completion, start a new run. The extension sends asynchronous reports and results as custom messages for session history. A result message includes the completed report under the same limit as a synchronous call. Report and result messages render as run cards with a state, short run ID, usage, a result preview, and the artifact path; the expanded view holds reports and the full path. Notifications are best-effort; use `agent_status` to check a run if a notification does not arrive.
 
 ## Child output limits
 

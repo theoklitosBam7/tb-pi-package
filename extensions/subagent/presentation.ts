@@ -6,6 +6,8 @@ import type { SubagentTermination } from "./result.js";
 
 /** Model-facing cap for a full status report. It prevents a transcript-sized payload. */
 export const MAX_STATUS_CHARS = 4_000;
+/** Model-facing cap for the subagent reports in one tool result or notification. */
+export const MAX_INLINE_REPORT_CHARS = 16_000;
 const MAX_LIST_TASK_CHARS = 200;
 const MAX_CARD_TASK_CHARS = 400;
 const MAX_LIST_PREVIEW_CHARS = 160;
@@ -56,6 +58,16 @@ function stripControlCharacters(value: string): string {
 
 export function sanitizeText(value: string): string {
   return stripControlCharacters(stripAnsi(value));
+}
+
+/** Wrap a report for the parent model. Returns undefined when it exceeds the character limit. */
+export function formatInlineReport(
+  report: string,
+  maxChars = MAX_INLINE_REPORT_CHARS,
+): string | undefined {
+  const text = sanitizeText(report).trim();
+  if (text.length > maxChars) return undefined;
+  return `<subagent_report>\n${text}\n</subagent_report>`;
 }
 
 export type RunStatus =
@@ -473,8 +485,9 @@ export function formatRunCounts(counts: {
 export function formatTerminalReport(options: {
   run: RunSummary;
   otherRuns: { active: number; completed: number; failed: number };
+  report?: string;
 }): string {
-  const { run, otherRuns } = options;
+  const { run, otherRuns, report } = options;
   const lines = [
     `${statusSymbol(run.status)} subagent ${run.agent} ${run.status}`,
     `  Run       ${run.id}`,
@@ -484,6 +497,14 @@ export function formatTerminalReport(options: {
   if (usage) lines.push(`  Usage     ${usage}`);
   if (otherRuns.active + otherRuns.completed + otherRuns.failed > 0) {
     lines.push(`  Other runs: ${formatRunCounts(otherRuns)}`);
+  }
+  if (run.status === "completed" && report !== undefined) {
+    const inlineReport = formatInlineReport(report);
+    if (inlineReport) lines.push(inlineReport);
+    else {
+      lines.push("The report is too long to include. Read the artifact before continuing.");
+      if (run.preview) lines.push(`Preview: ${run.preview}`);
+    }
   }
   return lines.join("\n");
 }

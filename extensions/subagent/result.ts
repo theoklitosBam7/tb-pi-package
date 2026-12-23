@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import type { UsageTotals, UsageTotalsWithTurns } from "../lib/usage.js";
+import { formatInlineReport, MAX_INLINE_REPORT_CHARS, sanitizeText } from "./presentation.js";
 import { getSubagentThinkingLabel, type SubagentThinkingLevel } from "./agents/agents.js";
 
 interface AbortableProcess {
@@ -234,42 +235,73 @@ export function getFinalOutput(messages: Message[]): string {
   return "";
 }
 
-export interface ParallelSummaryItem {
+type SummaryResult = Pick<SingleResult, "exitCode" | "stopReason" | "termination" | "preview">;
+
+export interface ParallelSummaryItem extends SummaryResult {
   agent: string;
   outputPath: string;
-  exitCode: number;
-  stopReason?: string;
-  termination?: SubagentTermination;
+  report?: string;
 }
 
 function cleanupSummary(termination?: SubagentTermination): string {
   return termination?.kind === "abort" ? " Cleanup: unknown." : "";
 }
 
-export function formatSingleSummary(
-  result: Pick<SingleResult, "exitCode" | "stopReason" | "termination">,
-  outputPath: string,
-): string {
-  return `Agent ${getResultSummaryStatus(result)}.${cleanupSummary(result.termination)} Read this file before continuing: ${outputPath}`;
+function formatCompletedReport(
+  result: SummaryResult,
+  report: string | undefined,
+  maxChars = MAX_INLINE_REPORT_CHARS,
+): string | undefined {
+  if (report === undefined || getResultStatus(result) !== "completed") return undefined;
+  return formatInlineReport(report, maxChars);
 }
 
+function formatReportOrPath(
+  result: SummaryResult,
+  outputPath: string,
+  inlineReport: string | undefined,
+): string {
+  if (inlineReport) return `Artifact: ${outputPath}\n${inlineReport}`;
+  const readInstruction = `Read this file before continuing: ${outputPath}`;
+  if (!result.preview || getResultStatus(result) !== "completed") return readInstruction;
+  return `${readInstruction}\nPreview: ${sanitizeText(result.preview)}`;
+}
+
+export function formatSingleSummary(
+  result: SummaryResult,
+  outputPath: string,
+  report?: string,
+): string {
+  const inlineReport = formatCompletedReport(result, report);
+  const reportOrPath = formatReportOrPath(result, outputPath, inlineReport);
+  return `Agent ${getResultSummaryStatus(result)}.${cleanupSummary(result.termination)} ${reportOrPath}`;
+}
+
+/** Only the last step can include its report. Earlier output already went to the next step. */
 export function formatChainSummary(
-  results: Array<Pick<SingleResult, "outputPath" | "exitCode" | "stopReason" | "termination">>,
+  results: Array<SummaryResult & Pick<SingleResult, "outputPath">>,
+  finalReport?: string,
 ): string {
   return results
     .map((result, index) => {
-      const status = getResultSummaryStatus(result);
-      const marker = index === results.length - 1 ? " (final)" : "";
-      return `Step ${index + 1} ${status}${marker}.${cleanupSummary(result.termination)} Read this file before continuing: ${result.outputPath}`;
+      const isFinal = index === results.length - 1;
+      const reportOrPath = isFinal
+        ? formatReportOrPath(result, result.outputPath!, formatCompletedReport(result, finalReport))
+        : `Artifact: ${result.outputPath}`;
+      const marker = isFinal ? " (final)" : "";
+      return `Step ${index + 1} ${getResultSummaryStatus(result)}${marker}.${cleanupSummary(result.termination)} ${reportOrPath}`;
     })
     .join("\n");
 }
 
 export function formatParallelSummary(results: ParallelSummaryItem[]): string {
   const successCount = results.filter((result) => getResultStatus(result) === "completed").length;
+  let remainingChars = MAX_INLINE_REPORT_CHARS;
   const lines = results.map((result) => {
-    const status = getResultSummaryStatus(result);
-    return `[${result.agent}] ${status}.${cleanupSummary(result.termination)} Read this file before continuing: ${result.outputPath}`;
+    const inlineReport = formatCompletedReport(result, result.report, remainingChars);
+    remainingChars -= inlineReport?.length ?? 0;
+    const reportOrPath = formatReportOrPath(result, result.outputPath, inlineReport);
+    return `[${result.agent}] ${getResultSummaryStatus(result)}.${cleanupSummary(result.termination)} ${reportOrPath}`;
   });
   return `Parallel: ${successCount}/${results.length} succeeded\n\n${lines.join("\n")}`;
 }
@@ -344,6 +376,7 @@ function getFailureDiagnostics(result: Pick<SingleResult, "errorMessage" | "stde
   };
 }
 
+/** Write the artifact, move the result to its stored form, and return the text for the parent. */
 export async function writeResultArtifact(options: {
   result: SingleResult;
   outputPath: string;
@@ -393,5 +426,8 @@ export async function writeResultArtifact(options: {
     .filter(Boolean)
     .join("\n\n");
   result.preview = buildPreview(finalOutput || diagnosticText);
-  return finalOutput || diagnosticText || "(no output)";
+  const report = finalOutput || diagnosticText || "(no output)";
+  return result.stopReason === "length"
+    ? `${report}\n\n[The report stopped at the model's output token limit.]`
+    : report;
 }
