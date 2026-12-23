@@ -68,6 +68,7 @@ import {
   type AgentOverridesSnapshot,
   getAgentConfigurationError,
   getAgentOverride,
+  getSkillPaths,
   loadAgentOverrides,
   resolveAgentOptions,
 } from "./agents/overrides.js";
@@ -672,6 +673,8 @@ export function buildSubagentArgs(options: {
   model?: string;
   thinking?: SubagentThinkingLevel;
   tools?: string[];
+  excludeTools?: string[];
+  skillPaths?: string[];
   promptPath?: string;
   task: string;
 }): string[] {
@@ -679,6 +682,12 @@ export function buildSubagentArgs(options: {
   if (options.model) args.push("--model", options.model);
   if (options.thinking) args.push("--thinking", options.thinking);
   if (options.tools && options.tools.length > 0) args.push("--tools", options.tools.join(","));
+  if (options.excludeTools && options.excludeTools.length > 0) {
+    args.push("--exclude-tools", options.excludeTools.join(","));
+  }
+  if (options.skillPaths) {
+    args.push("--no-skills", ...options.skillPaths.flatMap((skill) => ["--skill", skill]));
+  }
   if (options.promptPath) args.push("--append-system-prompt", options.promptPath);
   args.push(`Task: ${options.task}`);
   return args;
@@ -754,6 +763,7 @@ type RunSingleAgentOptions = {
   onUpdate: OnUpdateCallback | undefined;
   makeDetails: (results: SingleResult[]) => SubagentDetails;
   overrides: AgentOverridesSnapshot;
+  skillPaths: ReadonlyMap<string, string>;
   modelOverride?: string; // Model from tool input, takes priority
   modelFallback?: "configured" | "none";
   mainAgentModel?: string; // Fallback: main agent's current model
@@ -778,6 +788,7 @@ async function runSingleAgent({
   onUpdate,
   makeDetails,
   overrides,
+  skillPaths,
   modelOverride,
   modelFallback,
   mainAgentModel,
@@ -816,7 +827,7 @@ async function runSingleAgent({
   const agent = resolution.agent!;
   const resolvedName = resolution.resolvedName!;
   const overrideEntry = getAgentOverride(overrides, resolvedName);
-  const configError = getAgentConfigurationError(agent, overrideEntry);
+  const configError = getAgentConfigurationError(agent, overrideEntry, skillPaths);
   if (configError !== undefined) {
     return {
       agent: resolvedName,
@@ -985,6 +996,9 @@ async function runSingleAgent({
           managedRun && resolvedOptions.tools
             ? [...resolvedOptions.tools, "report_to_parent"]
             : resolvedOptions.tools,
+        excludeTools: resolvedOptions.excludeTools,
+        // The configuration check above rejects a skill without a path.
+        skillPaths: resolvedOptions.skills?.map((skill) => skillPaths.get(skill)!),
         promptPath: tmpPromptPath ?? undefined,
         task,
       });
@@ -2022,6 +2036,7 @@ export default function (pi: ExtensionAPI) {
       const mainAgentThinking = pi.getThinkingLevel?.();
       const discovery = discoverAgents(ctx.cwd, agentScope);
       const agents = discovery.agents;
+      const skillPaths = getSkillPaths(pi.getCommands?.() ?? []);
       const confirmProjectAgents = params.confirmProjectAgents ?? true;
 
       const modelValues = [
@@ -2230,7 +2245,8 @@ export default function (pi: ExtensionAPI) {
         const resolution = resolveAgent(agents, item.agent, item.subagent_type);
         if (resolution.error || !resolution.agent || !resolution.resolvedName) continue;
         const overrideEntry = getAgentOverride(overrides, resolution.resolvedName);
-        if (getAgentConfigurationError(resolution.agent, overrideEntry) !== undefined) continue;
+        if (getAgentConfigurationError(resolution.agent, overrideEntry, skillPaths) !== undefined)
+          continue;
         const modelOverride = item.model ?? params.model;
         const options = resolveAgentOptions(
           resolution.agent,
@@ -2355,7 +2371,7 @@ export default function (pi: ExtensionAPI) {
             };
           }
           const entry = getAgentOverride(overrides, resolution.resolvedName);
-          const configError = getAgentConfigurationError(resolution.agent, entry);
+          const configError = getAgentConfigurationError(resolution.agent, entry, skillPaths);
           if (configError)
             return {
               content: [{ type: "text", text: configError }],
@@ -2423,6 +2439,7 @@ export default function (pi: ExtensionAPI) {
                 onUpdate: undefined,
                 makeDetails: makeDetails(requestedMode),
                 overrides,
+                skillPaths,
                 modelOverride: item.model ?? params.model,
                 modelFallback: item.modelFallback ?? params.modelFallback,
                 mainAgentModel,
@@ -2575,6 +2592,7 @@ export default function (pi: ExtensionAPI) {
             onUpdate: chainUpdate,
             makeDetails: makeDetails("chain"),
             overrides,
+            skillPaths,
             modelOverride: step.model ?? params.model, // step.model takes priority, then top-level params.model
             modelFallback: step.modelFallback ?? params.modelFallback,
             mainAgentModel,
@@ -2722,6 +2740,7 @@ export default function (pi: ExtensionAPI) {
               },
               makeDetails: makeDetails("parallel"),
               overrides,
+              skillPaths,
               modelOverride: t.model ?? params.model, // task.model takes priority, then top-level params.model
               modelFallback: t.modelFallback ?? params.modelFallback,
               mainAgentModel,
@@ -2777,6 +2796,7 @@ export default function (pi: ExtensionAPI) {
           onUpdate,
           makeDetails: makeDetails("single"),
           overrides,
+          skillPaths,
           modelOverride: params.model, // top-level model for single mode
           modelFallback: params.modelFallback,
           mainAgentModel,

@@ -95,6 +95,30 @@ describe("buildSubagentArgs", () => {
   });
 });
 
+describe("buildSubagentArgs context options", () => {
+  const skillFlags = (skillPaths?: string[]) =>
+    buildSubagentArgs({ task: "Review", skillPaths }).slice(4, -1);
+
+  it("limits the child to the selected skills and keeps discovery when none are selected", () => {
+    expect(skillFlags(["/skills/tdd/SKILL.md", "/skills/pdf/SKILL.md"])).toEqual([
+      "--no-skills",
+      "--skill",
+      "/skills/tdd/SKILL.md",
+      "--skill",
+      "/skills/pdf/SKILL.md",
+    ]);
+    expect(skillFlags([])).toEqual(["--no-skills"]);
+    expect(skillFlags(undefined)).toEqual([]);
+  });
+
+  it("passes excluded tools to Pi", () => {
+    expect(
+      buildSubagentArgs({ task: "Review", excludeTools: ["agent", "ask_user"] }).slice(4, -1),
+    ).toEqual(["--exclude-tools", "agent,ask_user"]);
+    expect(buildSubagentArgs({ task: "Review", excludeTools: [] }).slice(4, -1)).toEqual([]);
+  });
+});
+
 describe("getFinalOutput", () => {
   it("returns the text of the last assistant message, ignoring earlier ones and user messages", () => {
     const messages = [user("hi"), assistant("first"), assistant("second")];
@@ -761,6 +785,10 @@ function registerPersistenceTestTools(
   const tools: Record<string, any> = {};
   subagentExtension({
     events: eventBus,
+    getCommands: () => [
+      { name: "tdd", source: "prompt", sourceInfo: { path: "/prompts/tdd.md" } },
+      { name: "skill:tdd", source: "skill", sourceInfo: { path: "/skills/tdd/SKILL.md" } },
+    ],
     getThinkingLevel: () => thinkingLevel,
     on(event: string, handler: () => void) {
       events[event] = handler;
@@ -3837,6 +3865,78 @@ describe("subagent execution options", () => {
     fs.rmSync(project, { recursive: true, force: true });
     vi.mocked(spawn).mockReset();
   });
+
+  it("launches the child with the loaded skill an agent names", async () => {
+    const project = createPersistenceTestProject(
+      "agent-skills-",
+      "---\nname: worker\ndescription: Test worker\nskills: tdd\nexclude_tools: agent\n---\n",
+    );
+    const child = createPersistenceTestChild();
+    vi.mocked(spawn).mockReturnValue(child as never);
+
+    try {
+      const execution = registerPersistenceTestTools().agent.execute(
+        "agent-skills",
+        { agent: "worker", task: "Review", agentScope: "project", confirmProjectAgents: false },
+        undefined,
+        undefined,
+        {
+          cwd: project,
+          hasUI: false,
+          sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
+        },
+      );
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+      child.emit("close", 0, null);
+      await execution;
+
+      const args = vi.mocked(spawn).mock.calls[0]?.[1]?.join(" ");
+      expect(args).toContain("--exclude-tools agent --no-skills --skill /skills/tdd/SKILL.md");
+    } finally {
+      vi.mocked(spawn).mockReset();
+      vi.unstubAllEnvs();
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])(
+    "rejects an agent whose skill is not loaded before spawning (async: %s)",
+    async (async) => {
+      const project = createPersistenceTestProject(
+        "missing-skill-",
+        "---\nname: worker\ndescription: Test worker\nskills: tdd, missing\n---\n",
+      );
+      try {
+        const result = await registerPersistenceTestTools().agent.execute(
+          "missing-skill",
+          {
+            async,
+            agent: "worker",
+            task: "Review",
+            agentScope: "project",
+            confirmProjectAgents: false,
+          },
+          undefined,
+          undefined,
+          {
+            cwd: project,
+            hasUI: false,
+            sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
+          },
+        );
+        const failure = async ? result.content[0].text : result.details.results[0].stderr;
+        expect(result.isError).toBe(true);
+        expect(failure).toBe(
+          'Agent "worker" names skills that this session has not loaded: missing.',
+        );
+        expect(spawn).not.toHaveBeenCalled();
+      } finally {
+        vi.mocked(spawn).mockReset();
+        vi.unstubAllEnvs();
+        fs.rmSync(project, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("rejects an agent with invalid thinking frontmatter before spawning", async () => {
     const project = createPersistenceTestProject(

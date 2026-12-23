@@ -23,6 +23,7 @@ import {
   type EffectiveModelSource,
   getAgentConfigurationError,
   getAgentOverride,
+  getSkillPaths,
   loadAgentOverrides,
   resolveAgentOptions,
 } from "./subagent/agents/overrides.js";
@@ -34,6 +35,8 @@ export interface AgentDefinition {
   name: string;
   description?: string;
   tools?: string[];
+  excludeTools?: string[];
+  skills?: string[];
   model?: string;
   effectiveModel?: string;
   effectiveModelSource: EffectiveModelSource;
@@ -54,14 +57,17 @@ export function createAgentDefinition(
   agent: AgentConfig,
   overrideEntry: AgentOverrideEntry | undefined,
   parentModel: string | undefined,
+  skillPaths: ReadonlyMap<string, string>,
 ): AgentDefinition {
   const override = overrideEntry?.kind === "valid" ? overrideEntry.value : undefined;
   const resolved = resolveAgentOptions(agent, override, { parentModel });
-  const configError = getAgentConfigurationError(agent, overrideEntry);
+  const configError = getAgentConfigurationError(agent, overrideEntry, skillPaths);
   return {
     name: agent.name,
     description: agent.description,
     tools: resolved.tools,
+    excludeTools: resolved.excludeTools,
+    skills: resolved.skills,
     model: agent.model,
     effectiveModel: resolved.effectiveModel,
     effectiveModelSource: resolved.effectiveModelSource,
@@ -82,11 +88,12 @@ export function createAgentDefinition(
 async function loadAllAgents(
   cwd: string,
   parentModel: string | undefined,
+  skillPaths: ReadonlyMap<string, string>,
 ): Promise<AgentDefinition[]> {
   const discovery = discoverAgents(cwd, "both");
   const overrides = loadAgentOverrides();
   return discovery.agents.map((agent) =>
-    createAgentDefinition(agent, getAgentOverride(overrides, agent.name), parentModel),
+    createAgentDefinition(agent, getAgentOverride(overrides, agent.name), parentModel, skillPaths),
   );
 }
 
@@ -107,6 +114,10 @@ function formatAgent(agent: AgentDefinition): string {
   }
 
   lines.push(`\n**Tools:** ${agent.tools?.join(", ") ?? "Pi default"}`);
+  if (agent.excludeTools?.length) {
+    lines.push(`**Excluded tools:** ${agent.excludeTools.join(", ")}`);
+  }
+  if (agent.skills) lines.push(`**Skills:** ${agent.skills.join(", ") || "none"}`);
 
   lines.push(`**Model:** ${agent.effectiveModel ?? "Pi default"} (${agent.effectiveModelSource})`);
   lines.push(
@@ -177,6 +188,10 @@ function formatAgentEntry(lines: string[], agent: AgentDefinition): void {
     lines.push(`- **Type:** ${agent.subagentType}`);
   }
   lines.push(`- **Tools:** ${agent.tools?.join(", ") ?? "Pi default"}`);
+  if (agent.excludeTools?.length) {
+    lines.push(`- **Excluded tools:** ${agent.excludeTools.join(", ")}`);
+  }
+  if (agent.skills) lines.push(`- **Skills:** ${agent.skills.join(", ") || "none"}`);
   lines.push(
     `- **Model:** ${agent.effectiveModel ?? "Pi default"} (${agent.effectiveModelSource})`,
   );
@@ -209,7 +224,11 @@ export default function listAgentsExtension(pi: ExtensionAPI) {
 
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
       const parentModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-      const agents = await loadAllAgents(ctx.cwd, parentModel);
+      const agents = await loadAllAgents(
+        ctx.cwd,
+        parentModel,
+        getSkillPaths(pi.getCommands?.() ?? []),
+      );
 
       if (agents.length === 0) {
         return {
@@ -234,6 +253,8 @@ export default function listAgentsExtension(pi: ExtensionAPI) {
             description: a.description,
             subagentType: a.subagentType,
             tools: a.tools,
+            excludeTools: a.excludeTools,
+            skills: a.skills,
             model: a.model,
             effectiveModel: a.effectiveModel,
             effectiveModelSource: a.effectiveModelSource,
@@ -255,7 +276,7 @@ export default function listAgentsExtension(pi: ExtensionAPI) {
       const parentModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
       let agents: AgentDefinition[];
       try {
-        agents = await loadAllAgents(ctx.cwd, parentModel);
+        agents = await loadAllAgents(ctx.cwd, parentModel, getSkillPaths(pi.getCommands?.() ?? []));
       } catch (error) {
         const message =
           error instanceof Error ? error.message : "Unable to load subagent overrides.";

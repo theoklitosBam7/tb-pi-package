@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "../is-record.js";
 import {
   parseSubagentThinkingLevel,
@@ -14,6 +14,8 @@ export interface AgentOverride {
   model?: string;
   thinking?: SubagentThinkingLevel;
   tools?: NonEmptyToolList;
+  excludeTools?: string[];
+  skills?: string[];
   systemPrompt?: string;
 }
 
@@ -26,18 +28,28 @@ export interface AgentOverridesSnapshot {
   entries: ReadonlyMap<string, AgentOverrideEntry>;
 }
 
-function isNonEmptyToolList(value: unknown): value is NonEmptyToolList {
+function isNameList(value: unknown): value is string[] {
   return (
     Array.isArray(value) &&
-    value.length > 0 &&
     value.every(
-      (tool: unknown) =>
-        typeof tool === "string" && tool.length > 0 && tool.trim() === tool && !tool.includes(","),
+      (name: unknown) =>
+        typeof name === "string" && name.length > 0 && name.trim() === name && !name.includes(","),
     )
   );
 }
 
-const AGENT_OVERRIDE_FIELDS = new Set(["model", "thinking", "tools", "systemPrompt"]);
+function isNonEmptyToolList(value: unknown): value is NonEmptyToolList {
+  return isNameList(value) && value.length > 0;
+}
+
+const AGENT_OVERRIDE_FIELDS = new Set([
+  "model",
+  "thinking",
+  "tools",
+  "excludeTools",
+  "skills",
+  "systemPrompt",
+]);
 
 function parseAgentOverride(
   settingsPath: string,
@@ -94,6 +106,18 @@ function parseAgentOverride(
       };
     }
     override.tools = value.tools;
+  }
+
+  for (const field of ["excludeTools", "skills"] as const) {
+    const names = value[field];
+    if (names === undefined) continue;
+    if (!isNameList(names)) {
+      return {
+        kind: "invalid",
+        error: `${settingsPath}: ${fieldPath}.${field} must be an array of names without commas or surrounding whitespace.`,
+      };
+    }
+    override[field] = names;
   }
 
   if (value.systemPrompt !== undefined) {
@@ -166,13 +190,30 @@ export function getAgentOverride(
   return snapshot.entries.get(agentName);
 }
 
+/** Map the names of the skills loaded in this session to their files. */
+export function getSkillPaths(commands: SlashCommandInfo[]): ReadonlyMap<string, string> {
+  return new Map(
+    commands
+      .filter((command) => command.source === "skill")
+      .map((command) => [command.name.replace(/^skill:/, ""), command.sourceInfo.path]),
+  );
+}
+
 export function getAgentConfigurationError(
   agent: AgentConfig,
   overrideEntry: AgentOverrideEntry | undefined,
+  skillPaths: ReadonlyMap<string, string>,
 ): string | undefined {
+  const override = overrideEntry?.kind === "valid" ? overrideEntry.value : undefined;
+  const missingSkills = (override?.skills ?? agent.skills ?? []).filter(
+    (skill) => !skillPaths.has(skill),
+  );
   const errors = [
     agent.configError,
     overrideEntry?.kind === "invalid" ? overrideEntry.error : undefined,
+    missingSkills.length > 0
+      ? `Agent "${agent.name}" names skills that this session has not loaded: ${missingSkills.join(", ")}.`
+      : undefined,
   ].filter((error): error is string => error !== undefined);
   return errors.length > 0 ? errors.join("; ") : undefined;
 }
@@ -188,6 +229,8 @@ export interface ResolvedAgentOptions {
   thinking?: SubagentThinkingLevel;
   thinkingSource?: "tool" | "settings" | "frontmatter";
   tools?: string[];
+  excludeTools?: string[];
+  skills?: string[];
   systemPrompt: string;
   systemPromptOverridden: boolean;
 }
@@ -252,6 +295,8 @@ export function resolveAgentOptions(
     thinking,
     thinkingSource,
     tools: override?.tools ?? agent.tools,
+    excludeTools: override?.excludeTools ?? agent.excludeTools,
+    skills: override?.skills ?? agent.skills,
     systemPrompt: systemPromptOverridden ? overrideSystemPrompt : agent.systemPrompt,
     systemPromptOverridden,
   };
