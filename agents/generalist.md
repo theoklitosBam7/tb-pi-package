@@ -1,6 +1,8 @@
 ---
 name: generalist
 description: Carries out a bounded task when no specialist fits, including skill-defined investigation and synthesis roles. Use scout, researcher, reviewer, or implementer when their role matches the task.
+model: openai/gpt-6-luna
+thinking: high
 subagent_type: generalist
 ---
 

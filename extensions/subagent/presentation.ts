@@ -70,6 +70,10 @@ export function formatInlineReport(
   return `<subagent_report>\n${text}\n</subagent_report>`;
 }
 
+export function formatInheritedModel(model: string): string {
+  return `${model} (inherited from the parent)`;
+}
+
 export type RunStatus =
   | "queued"
   | "running"
@@ -102,6 +106,7 @@ export interface RunSummary {
   usage?: UsageTotalsWithTurns & { contextTokens?: number };
   descendantUsage?: UsageTotals;
   termination?: SubagentTermination;
+  inheritedModel?: string;
   preview?: string;
 }
 
@@ -109,6 +114,7 @@ interface ResultFacts {
   usage?: UsageTotalsWithTurns & { contextTokens?: number };
   descendantUsage?: UsageTotals;
   termination?: SubagentTermination;
+  inheritedModel?: string;
   preview?: string;
 }
 
@@ -198,6 +204,9 @@ function readResultFacts(snapshot: RunSnapshot): ResultFacts {
     facts.descendantUsage = value.descendantUsage as unknown as UsageTotals;
   }
   facts.termination = value.termination as SubagentTermination | undefined;
+  if (value.modelInherited === true && typeof value.model === "string") {
+    facts.inheritedModel = value.model;
+  }
   if (typeof value.preview === "string") facts.preview = sanitizeText(value.preview);
   return facts;
 }
@@ -273,6 +282,7 @@ export function toRunSummary(snapshot: RunSnapshot): RunSummary {
     usage: facts.usage,
     descendantUsage: facts.descendantUsage,
     termination: facts.termination,
+    inheritedModel: facts.inheritedModel,
     preview: facts.preview,
   };
   return summary;
@@ -495,6 +505,7 @@ export function formatTerminalReport(options: {
   if (run.artifactPath) lines.push(`  Artifact  ${run.artifactPath}`);
   const usage = run.usage ? formatUsage(run.usage) : "";
   if (usage) lines.push(`  Usage     ${usage}`);
+  if (run.inheritedModel) lines.push(`  Model     ${formatInheritedModel(run.inheritedModel)}`);
   if (otherRuns.active + otherRuns.completed + otherRuns.failed > 0) {
     lines.push(`  Other runs: ${formatRunCounts(otherRuns)}`);
   }

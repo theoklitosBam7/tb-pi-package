@@ -9,14 +9,14 @@ Both locations are searched recursively, including subdirectories. Only `.md` fi
 
 ## Frontmatter
 
-| Field           | Required | Behavior                                                      |
-| --------------- | -------- | ------------------------------------------------------------- |
-| `name`          | yes      | Agent name used by the `agent` tool and `/agents`.            |
-| `description`   | yes      | Shown in agent listings.                                      |
-| `tools`         | no       | Comma-separated tool names, for example `read, rg`.           |
-| `model`         | no       | Model as `provider/id`.                                       |
-| `thinking`      | no       | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. |
-| `subagent_type` | no       | Type label for selection through `subagent_type`.             |
+| Field           | Required | Behavior                                                               |
+| --------------- | -------- | ---------------------------------------------------------------------- |
+| `name`          | yes      | Agent name used by the `agent` tool and `/agents`.                     |
+| `description`   | yes      | Shown in agent listings.                                               |
+| `tools`         | no       | Comma-separated tool names, for example `read, rg`.                    |
+| `model`         | no       | Model as `provider/id`. Without it, the agent uses the parent's model. |
+| `thinking`      | no       | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.          |
+| `subagent_type` | no       | Type label for selection through `subagent_type`.                      |
 
 The Markdown body below the frontmatter is the agent's system prompt. An invalid `thinking` value stops that agent before it starts. `/agents` and `list_agents` show the error and still list the other agents. Settings overrides replace frontmatter values; see [Subagent overrides](subagent-overrides.md).
 
@@ -35,7 +35,7 @@ Review changes for correctness and test coverage.
 
 ## Built-in agents
 
-The package ships six agents in `agents/`. Each has a role and a tool set:
+The package ships six agents in `agents/`. Each selects its own model and thinking level, so none of them uses the parent's model by default. Copy the files you want to `~/.pi/agent/agents`; a package update does not change your copies. Each agent has a role and a tool set:
 
 | Agent         | Type             | Tools                                                       | Role                                                                        |
 | ------------- | ---------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------- |

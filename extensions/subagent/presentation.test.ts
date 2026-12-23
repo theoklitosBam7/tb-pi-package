@@ -403,6 +403,22 @@ describe("formatTerminalReport", () => {
     expect(long).toContain("Documentation phase 7 is complete.");
   });
 
+  it("names the model only when the run inherited it from the parent", () => {
+    const otherRuns = { active: 0, completed: 0, failed: 0 };
+    const report = (value: Record<string, unknown>) =>
+      formatTerminalReport({
+        run: toRunSummary(
+          completedRun({ state: { kind: "completed", result: { status: "completed", value } } }),
+        ),
+        otherRuns,
+      });
+
+    expect(report({ model: "openai/gpt-5", modelInherited: true })).toContain(
+      "openai/gpt-5 (inherited from the parent)",
+    );
+    expect(report({ model: "openai/gpt-5" })).not.toContain("openai/gpt-5");
+  });
+
   it("omits the other-run line when the run is the only one", () => {
     const text = formatTerminalReport({
       run: toRunSummary(completedRun()),

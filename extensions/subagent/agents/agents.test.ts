@@ -1,8 +1,10 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { discoverAgents } from "./agents.js";
+import { resolveAgentOptions } from "./overrides.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -46,5 +48,33 @@ describe("discoverAgents", () => {
       name: "reviewer",
       configError: `${agent.filePath}: thinking must be one of off, minimal, low, medium, high, xhigh, max.`,
     });
+  });
+});
+
+describe("packaged agents", () => {
+  it("never select the parent model by default", () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-agents-"));
+    temporaryDirectories.push(cwd);
+    fs.mkdirSync(path.join(cwd, ".pi"));
+    fs.cpSync(
+      fileURLToPath(new URL("../../../agents", import.meta.url)),
+      path.join(cwd, ".pi", "agents"),
+      { recursive: true },
+    );
+
+    const { agents } = discoverAgents(cwd, "project");
+
+    expect(agents.map((agent) => agent.name).sort()).toEqual([
+      "generalist",
+      "implementer",
+      "oracle",
+      "researcher",
+      "reviewer",
+      "scout",
+    ]);
+    for (const agent of agents) {
+      const options = resolveAgentOptions(agent, undefined, { parentModel: "parent/expensive" });
+      expect(options.effectiveModelSource, agent.name).toBe("frontmatter");
+    }
   });
 });

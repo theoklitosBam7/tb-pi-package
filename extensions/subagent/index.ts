@@ -74,6 +74,7 @@ import {
 import {
   buildArtifactPath,
   formatChainSummary,
+  formatModelLabel,
   formatParallelSummary,
   formatSingleSummary,
   getFinalOutput,
@@ -476,7 +477,8 @@ function renderSubagentResultMessage(
       (runId ? theme.fg("muted", ` ${shortRunId(runId)}`) : "");
     content.addChild(new Text(header, 0, 0));
 
-    const usage = result ? formatResultUsageStats(result) : "";
+    const inheritedModel = result?.modelInherited ? formatModelLabel(result) : undefined;
+    const usage = result ? formatResultUsageStats(result, inheritedModel) : "";
     const meta = [status ? `Run ${status}` : "", usage].filter(Boolean).join(" · ");
     if (meta) content.addChild(new Text(theme.fg("muted", meta), 0, 0));
 
@@ -933,6 +935,7 @@ async function runSingleAgent({
         turns: 0,
       },
       model: model,
+      modelInherited: model !== undefined && model === resolvedOptions.inheritedModel,
       modelProvenance,
       ...resolveResultThinking(resolvedOptions.thinking),
       systemPromptOverridden: resolvedOptions.systemPromptOverridden,
@@ -2742,6 +2745,8 @@ export default function (pi: ExtensionAPI) {
             exitCode: r.exitCode,
             stopReason: r.stopReason,
             termination: r.termination,
+            model: r.model,
+            modelInherited: r.modelInherited,
             preview: r.preview,
             outputPath: r.outputPath!,
             report: reports[index],
@@ -2958,7 +2963,7 @@ export default function (pi: ExtensionAPI) {
               container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
             }
           }
-          const usageStr = formatResultUsageStats(r, r.model);
+          const usageStr = formatResultUsageStats(r, formatModelLabel(r));
           if (usageStr) {
             container.addChild(new Spacer(1));
             container.addChild(new Text(theme.fg("dim", usageStr), 0, 0));
@@ -2977,7 +2982,7 @@ export default function (pi: ExtensionAPI) {
           }
         } else if (displayItems.length === 0) text += `\n${theme.fg("muted", "(no output)")}`;
         else text += `\n${renderDisplayItems(displayItems, COLLAPSED_ITEM_COUNT)}`;
-        const usageStr = formatResultUsageStats(r, r.model);
+        const usageStr = formatResultUsageStats(r, formatModelLabel(r));
         if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
         text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
         return new Text(text, 0, 0);
@@ -3052,7 +3057,7 @@ export default function (pi: ExtensionAPI) {
               container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
             }
 
-            const stepUsage = formatResultUsageStats(r, r.model);
+            const stepUsage = formatResultUsageStats(r, formatModelLabel(r));
             if (stepUsage) container.addChild(new Text(theme.fg("dim", stepUsage), 0, 0));
           }
 
@@ -3146,7 +3151,7 @@ export default function (pi: ExtensionAPI) {
               container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
             }
 
-            const taskUsage = formatResultUsageStats(r, r.model);
+            const taskUsage = formatResultUsageStats(r, formatModelLabel(r));
             if (taskUsage) container.addChild(new Text(theme.fg("dim", taskUsage), 0, 0));
           }
 

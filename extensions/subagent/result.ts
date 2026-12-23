@@ -4,7 +4,12 @@ import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import type { UsageTotals, UsageTotalsWithTurns } from "../lib/usage.js";
-import { formatInlineReport, MAX_INLINE_REPORT_CHARS, sanitizeText } from "./presentation.js";
+import {
+  formatInheritedModel,
+  formatInlineReport,
+  MAX_INLINE_REPORT_CHARS,
+  sanitizeText,
+} from "./presentation.js";
 import { getSubagentThinkingLabel, type SubagentThinkingLevel } from "./agents/agents.js";
 
 interface AbortableProcess {
@@ -89,6 +94,8 @@ interface SingleResultData {
   descendantUsage?: UsageTotals;
   descendantRuns?: number;
   model?: string;
+  /** True when the run used the parent model because nothing else selected a model. */
+  modelInherited?: boolean;
   modelProvenance?: ModelProvenance;
   systemPromptOverridden?: boolean;
   stopReason?: string;
@@ -221,6 +228,12 @@ function getToolCallDisplayItems(messages: Message[]): ResultDisplayItem[] {
   return items;
 }
 
+export function formatModelLabel(
+  result: Pick<SingleResult, "model" | "modelInherited">,
+): string | undefined {
+  return result.model && result.modelInherited ? formatInheritedModel(result.model) : result.model;
+}
+
 export function getFinalOutput(messages: Message[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
@@ -235,7 +248,10 @@ export function getFinalOutput(messages: Message[]): string {
   return "";
 }
 
-type SummaryResult = Pick<SingleResult, "exitCode" | "stopReason" | "termination" | "preview">;
+type SummaryResult = Pick<
+  SingleResult,
+  "exitCode" | "stopReason" | "termination" | "preview" | "model" | "modelInherited"
+>;
 
 export interface ParallelSummaryItem extends SummaryResult {
   agent: string;
@@ -245,6 +261,10 @@ export interface ParallelSummaryItem extends SummaryResult {
 
 function cleanupSummary(termination?: SubagentTermination): string {
   return termination?.kind === "abort" ? " Cleanup: unknown." : "";
+}
+
+function inheritedModelSummary(result: SummaryResult): string {
+  return result.modelInherited ? ` Model: ${formatModelLabel(result)}.` : "";
 }
 
 function formatCompletedReport(
@@ -274,7 +294,7 @@ export function formatSingleSummary(
 ): string {
   const inlineReport = formatCompletedReport(result, report);
   const reportOrPath = formatReportOrPath(result, outputPath, inlineReport);
-  return `Agent ${getResultSummaryStatus(result)}.${cleanupSummary(result.termination)} ${reportOrPath}`;
+  return `Agent ${getResultSummaryStatus(result)}.${cleanupSummary(result.termination)}${inheritedModelSummary(result)} ${reportOrPath}`;
 }
 
 /** Only the last step can include its report. Earlier output already went to the next step. */
@@ -289,7 +309,7 @@ export function formatChainSummary(
         ? formatReportOrPath(result, result.outputPath!, formatCompletedReport(result, finalReport))
         : `Artifact: ${result.outputPath}`;
       const marker = isFinal ? " (final)" : "";
-      return `Step ${index + 1} ${getResultSummaryStatus(result)}${marker}.${cleanupSummary(result.termination)} ${reportOrPath}`;
+      return `Step ${index + 1} ${getResultSummaryStatus(result)}${marker}.${cleanupSummary(result.termination)}${inheritedModelSummary(result)} ${reportOrPath}`;
     })
     .join("\n");
 }
@@ -301,7 +321,7 @@ export function formatParallelSummary(results: ParallelSummaryItem[]): string {
     const inlineReport = formatCompletedReport(result, result.report, remainingChars);
     remainingChars -= inlineReport?.length ?? 0;
     const reportOrPath = formatReportOrPath(result, result.outputPath, inlineReport);
-    return `[${result.agent}] ${getResultSummaryStatus(result)}.${cleanupSummary(result.termination)} ${reportOrPath}`;
+    return `[${result.agent}] ${getResultSummaryStatus(result)}.${cleanupSummary(result.termination)}${inheritedModelSummary(result)} ${reportOrPath}`;
   });
   return `Parallel: ${successCount}/${results.length} succeeded\n\n${lines.join("\n")}`;
 }
@@ -391,7 +411,7 @@ export async function writeResultArtifact(options: {
   const markdown = formatArtifactMarkdown({
     agent: result.agent,
     status,
-    model: result.model,
+    model: formatModelLabel(result),
     modelProvenance: result.modelProvenance,
     thinkingLabel: formatResultThinking(result),
     exitCode: result.exitCode,

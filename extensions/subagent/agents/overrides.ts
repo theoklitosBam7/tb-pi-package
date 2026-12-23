@@ -183,6 +183,8 @@ export interface ResolvedAgentOptions {
   modelsToTry: Array<string | undefined>;
   effectiveModel?: string;
   effectiveModelSource: EffectiveModelSource;
+  /** Set when the parent model is a candidate that no tool input or agent setting selected. */
+  inheritedModel?: string;
   thinking?: SubagentThinkingLevel;
   thinkingSource?: "tool" | "settings" | "frontmatter";
   tools?: string[];
@@ -212,6 +214,7 @@ export function resolveAgentOptions(
   const modelsToTry: Array<string | undefined> = [];
   let effectiveModel: string | undefined;
   let effectiveModelSource: EffectiveModelSource = "default";
+  let inheritedModel: string | undefined;
 
   for (const candidate of candidates) {
     if (candidate.model === undefined || modelsToTry.includes(candidate.model)) continue;
@@ -219,6 +222,7 @@ export function resolveAgentOptions(
       effectiveModel = candidate.model;
       effectiveModelSource = candidate.source;
     }
+    if (candidate.source === "parent") inheritedModel = candidate.model;
     modelsToTry.push(candidate.model);
   }
   if (modelsToTry.length === 0) modelsToTry.push(undefined);
@@ -244,6 +248,7 @@ export function resolveAgentOptions(
     modelsToTry,
     effectiveModel,
     effectiveModelSource,
+    inheritedModel,
     thinking,
     thinkingSource,
     tools: override?.tools ?? agent.tools,

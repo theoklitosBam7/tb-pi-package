@@ -255,6 +255,7 @@ describe("resolveAgentOptions", () => {
       modelsToTry: ["tool/model", "settings/model", "frontmatter/model", "parent/model"],
       effectiveModel: "tool/model",
       effectiveModelSource: "tool",
+      inheritedModel: "parent/model",
       thinking: "xhigh",
       thinkingSource: "settings",
       tools: ["write"],

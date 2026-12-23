@@ -3535,6 +3535,67 @@ describe("subagent execution options", () => {
     }
   });
 
+  it.each([
+    ["no model of its own", "", undefined, true],
+    ["a frontmatter model", "model: frontmatter/model\n", undefined, false],
+    ["the same frontmatter model as the parent", "model: openai/gpt-5\n", undefined, false],
+    ["an explicit inherit request", "", "inherit", false],
+  ])(
+    "reports an inherited parent model for %s: %s",
+    async (_case, frontmatter, model, inherited) => {
+      const project = createPersistenceTestProject(
+        "inherited-model-",
+        `---\nname: worker\ndescription: Test worker\n${frontmatter}---\n`,
+      );
+      const child = createPersistenceTestChild();
+      vi.mocked(spawn).mockReturnValue(child as never);
+      const tools = registerPersistenceTestTools();
+
+      try {
+        const execution = tools.agent.execute(
+          "inherited-model",
+          {
+            agent: "worker",
+            task: "Review",
+            ...(model ? { model } : {}),
+            agentScope: "project",
+            confirmProjectAgents: false,
+          },
+          undefined,
+          undefined,
+          {
+            cwd: project,
+            hasUI: false,
+            model: { provider: "openai", id: "gpt-5" },
+            sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
+          },
+        );
+        await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+        child.emit("close", 0, null);
+        const result = await execution;
+
+        const notice = "Model: openai/gpt-5 (inherited from the parent)";
+        const artifact = fs.readFileSync(result.details.results[0].outputPath, "utf8");
+        const card = tools.agent
+          .renderResult(
+            result,
+            { expanded: false, isPartial: false },
+            { bold: (text: string) => text, fg: (_color: string, text: string) => text },
+            {},
+          )
+          .render(200)
+          .join("\n");
+        expect(result.content[0].text.includes(notice)).toBe(inherited);
+        expect(artifact.includes(notice)).toBe(inherited);
+        expect(card.includes("openai/gpt-5 (inherited from the parent)")).toBe(inherited);
+      } finally {
+        vi.mocked(spawn).mockReset();
+        vi.unstubAllEnvs();
+        fs.rmSync(project, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("says when the model's token limit cut off the report", async () => {
     const project = createPersistenceTestProject(
       "cut-off-report-",
