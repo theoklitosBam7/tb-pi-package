@@ -33,7 +33,7 @@ In TUI mode, each question replaces the input area below the transcript while op
 
 ## list_agents
 
-`list_agents` returns the available agents with their source, tools, model, and thinking level. `/agents` shows the same list in the terminal UI, including per-agent configuration errors.
+`list_agents` returns the available agents with their source, tools, excluded tools, selected skills, model, and thinking level. `/agents` shows the same list in the terminal UI, including per-agent configuration errors.
 
 ## Automatic recaps and /summary
 

@@ -68,6 +68,29 @@ describe("loadAgentOverrides", () => {
     },
   );
 
+  it.each(["skills", "excludeTools"])("accepts a list or an empty list in %s", (field) => {
+    const load = (value: unknown) =>
+      getAgentOverride(
+        loadAgentOverrides({
+          agentDir: createAgentDir({
+            subagents: { agentOverrides: { reviewer: { [field]: value } } },
+          }),
+        }),
+        "reviewer",
+      );
+
+    expect(load(["one", "two"])).toEqual({ kind: "valid", value: { [field]: ["one", "two"] } });
+    expect(load([])).toEqual({ kind: "valid", value: { [field]: [] } });
+    for (const invalid of ["one", [""], [" one"], ["one,two"], [1]]) {
+      expect(load(invalid)).toMatchObject({
+        kind: "invalid",
+        error: expect.stringContaining(
+          `subagents.agentOverrides.reviewer.${field} must be an array of names without commas or surrounding whitespace.`,
+        ),
+      });
+    }
+  });
+
   it("isolates an unknown field error to its named agent", () => {
     const agentDir = createAgentDir({
       subagents: {
@@ -255,6 +278,7 @@ describe("resolveAgentOptions", () => {
       modelsToTry: ["tool/model", "settings/model", "frontmatter/model", "parent/model"],
       effectiveModel: "tool/model",
       effectiveModelSource: "tool",
+      inheritedModel: "parent/model",
       thinking: "xhigh",
       thinkingSource: "settings",
       tools: ["write"],
@@ -270,6 +294,19 @@ describe("resolveAgentOptions", () => {
       thinking: "low",
       thinkingSource: "frontmatter",
       tools: ["read", "rg"],
+    });
+  });
+
+  it("replaces frontmatter skills and excluded tools with settings, including empty lists", () => {
+    const agent = { ...reviewerAgent, skills: ["tdd"], excludeTools: ["agent"] };
+
+    expect(resolveAgentOptions(agent, undefined)).toMatchObject({
+      skills: ["tdd"],
+      excludeTools: ["agent"],
+    });
+    expect(resolveAgentOptions(agent, { skills: [], excludeTools: [] })).toMatchObject({
+      skills: [],
+      excludeTools: [],
     });
   });
 });

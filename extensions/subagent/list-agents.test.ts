@@ -42,7 +42,7 @@ describe("agent override listing", () => {
       },
     };
 
-    const definition = createAgentDefinition(reviewer, entry, "parent/model");
+    const definition = createAgentDefinition(reviewer, entry, "parent/model", new Map());
     const text = buildAgentListResponse([definition]);
 
     expect(definition).toMatchObject({
@@ -65,7 +65,12 @@ describe("agent override listing", () => {
 
   it("shows frontmatter thinking with its source", () => {
     const frontmatterReviewer: AgentConfig = { ...reviewer, thinking: "low" };
-    const definition = createAgentDefinition(frontmatterReviewer, undefined, "parent/model");
+    const definition = createAgentDefinition(
+      frontmatterReviewer,
+      undefined,
+      "parent/model",
+      new Map(),
+    );
     const text = buildAgentListResponse([definition]);
 
     expect(definition).toMatchObject({ thinking: "low", thinkingSource: "frontmatter" });
@@ -74,17 +79,44 @@ describe("agent override listing", () => {
 
   it("shows Pi default tools when the agent has no tools list", () => {
     const agentWithoutTools: AgentConfig = { ...reviewer, tools: undefined };
-    const definition = createAgentDefinition(agentWithoutTools, undefined, "parent/model");
+    const definition = createAgentDefinition(
+      agentWithoutTools,
+      undefined,
+      "parent/model",
+      new Map(),
+    );
     const text = buildAgentListResponse([definition]);
 
     expect(definition.tools).toBeUndefined();
     expect(text).toContain("- **Tools:** Pi default");
   });
 
+  it("shows selected skills, excluded tools, and a skill that is not loaded", () => {
+    const agent: AgentConfig = {
+      ...reviewer,
+      skills: ["tdd"],
+      excludeTools: ["agent", "ask_user"],
+    };
+    const skillPaths = new Map([["tdd", "/skills/tdd/SKILL.md"]]);
+
+    const available = createAgentDefinition(agent, undefined, "parent/model", skillPaths);
+    const text = buildAgentListResponse([available]);
+    expect(text).toContain("- **Skills:** tdd");
+    expect(text).toContain("- **Excluded tools:** agent, ask_user");
+    expect(available.configError).toBeUndefined();
+
+    const missing = createAgentDefinition(agent, undefined, "parent/model", new Map());
+    expect(buildAgentListResponse([missing])).toContain(
+      '**Configuration error:** Agent "reviewer" names skills that this session has not loaded: tdd.',
+    );
+    const unrestricted = createAgentDefinition(reviewer, undefined, "parent/model", new Map());
+    expect(buildAgentListResponse([unrestricted])).not.toContain("**Skills:**");
+  });
+
   it("shows an agent frontmatter configuration error", () => {
     const configError = "/agents/reviewer.md: thinking must use a supported level.";
     const invalidReviewer = { ...reviewer, configError };
-    const definition = createAgentDefinition(invalidReviewer, undefined, "parent/model");
+    const definition = createAgentDefinition(invalidReviewer, undefined, "parent/model", new Map());
     const text = buildAgentListResponse([definition]);
 
     expect(definition.configError).toBe(configError);
@@ -100,6 +132,7 @@ describe("agent override listing", () => {
       { ...reviewer, configError: frontmatterError },
       invalidEntry,
       "parent/model",
+      new Map(),
     );
 
     const text = buildAgentListResponse([invalidReviewer]);
@@ -112,11 +145,17 @@ describe("agent override listing", () => {
       kind: "invalid",
       error: "/agent/settings.json: subagents.agentOverrides.reviewer.thinking is invalid.",
     };
-    const invalidReviewer = createAgentDefinition(reviewer, invalidEntry, "parent/model");
+    const invalidReviewer = createAgentDefinition(
+      reviewer,
+      invalidEntry,
+      "parent/model",
+      new Map(),
+    );
     const validResearcher = createAgentDefinition(
       { ...reviewer, name: "researcher", description: "Researches APIs" },
       undefined,
       "parent/model",
+      new Map(),
     );
 
     const text = buildAgentListResponse([invalidReviewer, validResearcher]);

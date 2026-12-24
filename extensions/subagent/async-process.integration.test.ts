@@ -278,6 +278,97 @@ describe("asynchronous subagent process integration", () => {
     15_000,
   );
 
+  it.runIf(process.platform !== "win32").each([
+    {
+      failure: "handles the prompt without a run and ignores SIGTERM",
+      disposition: "handled",
+      ignoresSigterm: true,
+      error: "RPC error: RPC prompt was handled without starting a run.",
+      signal: "SIGKILL",
+    },
+    {
+      failure: "settles but does not exit",
+      disposition: "started",
+      ignoresSigterm: false,
+      error: "RPC error: RPC child did not exit after settlement.",
+      signal: "SIGTERM",
+    },
+  ])(
+    "[process integration] stops and fails a managed child that $failure",
+    async ({ disposition, ignoresSigterm, error, signal }) => {
+      const project = createProject();
+      vi.stubEnv("PI_CODING_AGENT_DIR", project);
+      const fixturePath = path.join(project, "failing-child.cjs");
+      fs.writeFileSync(
+        fixturePath,
+        [
+          ignoresSigterm ? 'process.on("SIGTERM", () => {});' : "",
+          "setInterval(() => {}, 1_000);",
+          'process.stdin.once("data", (line) => {',
+          "  const { id } = JSON.parse(line);",
+          '  const write = (record) => process.stdout.write(JSON.stringify(record) + "\\n");',
+          `  write({ type: "response", id, command: "prompt", success: true, data: { disposition: "${disposition}" } });`,
+          disposition === "started" ? '  write({ type: "agent_settled", aborted: false });' : "",
+          "});",
+        ].join("\n"),
+      );
+      const { spawn: realSpawn } =
+        await vi.importActual<typeof import("node:child_process")>("node:child_process");
+      let child: ReturnType<typeof realSpawn> | undefined;
+      vi.mocked(spawn).mockImplementation((_command, _args, options) => {
+        child = realSpawn(process.execPath, [fixturePath], options);
+        return child as never;
+      });
+      const events: Record<string, (...args: any[]) => unknown> = {};
+      const tools = registerSubagentTools(events);
+      const context = {
+        cwd: project,
+        hasUI: false,
+        sessionManager: {
+          getSessionFile: () => path.join(project, "session.jsonl"),
+          getSessionId: () => "managed-failure-session",
+        },
+      };
+
+      try {
+        const launched = await tools.agent.execute(
+          "async-rpc-failure",
+          {
+            async: true,
+            agent: "worker",
+            task: "Fail the RPC exchange",
+            agentScope: "project",
+            confirmProjectAgents: false,
+          },
+          undefined,
+          undefined,
+          context,
+        );
+        const runId = toolDetails(launched).runs?.[0]?.id;
+        await vi.waitFor(
+          async () => {
+            const status = await tools.agent_status.execute(
+              "managed-failure-status",
+              { runId },
+              undefined,
+              undefined,
+              context,
+            );
+            expect(toolDetails(status).run).toMatchObject({
+              status: "failed",
+              error: expect.stringContaining(error),
+            });
+          },
+          { timeout: 10_000 },
+        );
+        expect(child?.signalCode).toBe(signal);
+      } finally {
+        await events.session_shutdown();
+      }
+    },
+    15_000,
+  );
+
   it.runIf(process.platform !== "win32")(
     "[process integration] completes A while B reports, receives steering, and stays cancellable",
     async () => {
@@ -382,6 +473,16 @@ describe("asynchronous subagent process integration", () => {
         bRunId = runs?.[1]?.id;
         expect(typeof aRunId).toBe("string");
         expect(typeof bRunId).toBe("string");
+        await vi.waitFor(() => {
+          const terminal = notifications.find(
+            (notification) =>
+              notification.customType === "subagent-result" &&
+              notification.details.runId === aRunId,
+          );
+          expect(terminal?.content).toContain(
+            "<subagent_report>\nA completed while B was active.\n</subagent_report>",
+          );
+        });
         await vi.waitFor(() => {
           expect(fs.existsSync(aReadyPath)).toBe(true);
           expect(fs.existsSync(bReadyPath)).toBe(true);

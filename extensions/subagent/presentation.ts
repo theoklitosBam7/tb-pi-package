@@ -6,6 +6,8 @@ import type { SubagentTermination } from "./result.js";
 
 /** Model-facing cap for a full status report. It prevents a transcript-sized payload. */
 export const MAX_STATUS_CHARS = 4_000;
+/** Model-facing cap for the subagent reports in one tool result or notification. */
+export const MAX_INLINE_REPORT_CHARS = 16_000;
 const MAX_LIST_TASK_CHARS = 200;
 const MAX_CARD_TASK_CHARS = 400;
 const MAX_LIST_PREVIEW_CHARS = 160;
@@ -58,6 +60,20 @@ export function sanitizeText(value: string): string {
   return stripControlCharacters(stripAnsi(value));
 }
 
+/** Wrap a report for the parent model. Returns undefined when it exceeds the character limit. */
+export function formatInlineReport(
+  report: string,
+  maxChars = MAX_INLINE_REPORT_CHARS,
+): string | undefined {
+  const text = sanitizeText(report).trim();
+  if (text.length > maxChars) return undefined;
+  return `<subagent_report>\n${text}\n</subagent_report>`;
+}
+
+export function formatInheritedModel(model: string): string {
+  return `${model} (inherited from the parent)`;
+}
+
 export type RunStatus =
   | "queued"
   | "running"
@@ -90,6 +106,7 @@ export interface RunSummary {
   usage?: UsageTotalsWithTurns & { contextTokens?: number };
   descendantUsage?: UsageTotals;
   termination?: SubagentTermination;
+  inheritedModel?: string;
   preview?: string;
 }
 
@@ -97,6 +114,7 @@ interface ResultFacts {
   usage?: UsageTotalsWithTurns & { contextTokens?: number };
   descendantUsage?: UsageTotals;
   termination?: SubagentTermination;
+  inheritedModel?: string;
   preview?: string;
 }
 
@@ -186,6 +204,9 @@ function readResultFacts(snapshot: RunSnapshot): ResultFacts {
     facts.descendantUsage = value.descendantUsage as unknown as UsageTotals;
   }
   facts.termination = value.termination as SubagentTermination | undefined;
+  if (value.modelInherited === true && typeof value.model === "string") {
+    facts.inheritedModel = value.model;
+  }
   if (typeof value.preview === "string") facts.preview = sanitizeText(value.preview);
   return facts;
 }
@@ -261,6 +282,7 @@ export function toRunSummary(snapshot: RunSnapshot): RunSummary {
     usage: facts.usage,
     descendantUsage: facts.descendantUsage,
     termination: facts.termination,
+    inheritedModel: facts.inheritedModel,
     preview: facts.preview,
   };
   return summary;
@@ -473,8 +495,9 @@ export function formatRunCounts(counts: {
 export function formatTerminalReport(options: {
   run: RunSummary;
   otherRuns: { active: number; completed: number; failed: number };
+  report?: string;
 }): string {
-  const { run, otherRuns } = options;
+  const { run, otherRuns, report } = options;
   const lines = [
     `${statusSymbol(run.status)} subagent ${run.agent} ${run.status}`,
     `  Run       ${run.id}`,
@@ -482,8 +505,17 @@ export function formatTerminalReport(options: {
   if (run.artifactPath) lines.push(`  Artifact  ${run.artifactPath}`);
   const usage = run.usage ? formatUsage(run.usage) : "";
   if (usage) lines.push(`  Usage     ${usage}`);
+  if (run.inheritedModel) lines.push(`  Model     ${formatInheritedModel(run.inheritedModel)}`);
   if (otherRuns.active + otherRuns.completed + otherRuns.failed > 0) {
     lines.push(`  Other runs: ${formatRunCounts(otherRuns)}`);
+  }
+  if (run.status === "completed" && report !== undefined) {
+    const inlineReport = formatInlineReport(report);
+    if (inlineReport) lines.push(inlineReport);
+    else {
+      lines.push("The report is too long to include. Read the artifact before continuing.");
+      if (run.preview) lines.push(`Preview: ${run.preview}`);
+    }
   }
   return lines.join("\n");
 }
@@ -492,8 +524,10 @@ export function formatReportNotification(options: {
   agent: string;
   runId: string;
   content: string;
+  needsReply: boolean;
 }): string {
-  return `Subagent ${options.agent} report (run ${options.runId}):\n${sanitizeText(options.content)}`;
+  const request = options.needsReply ? ", reply with agent_send" : "";
+  return `Subagent ${options.agent} report (run ${options.runId}${request}):\n${sanitizeText(options.content)}`;
 }
 
 /** Recover the report body from the model-facing notification text. */

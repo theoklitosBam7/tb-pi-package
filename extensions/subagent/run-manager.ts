@@ -10,6 +10,8 @@ export type RunState =
 export interface RunResult {
   status?: "completed" | "failed" | "aborted" | "timed-out";
   artifactPath?: string;
+  /** Text for the terminal notification. The artifact keeps the permanent copy. */
+  report?: string;
   error?: string;
   value?: unknown;
 }
@@ -40,7 +42,7 @@ export interface RunControlMessage {
 export interface RunContext {
   runId: string;
   signal: AbortSignal;
-  report(content: string): Promise<boolean>;
+  report(content: string, options?: { needsReply?: boolean }): Promise<boolean>;
   registerControl(handler: (message: RunControlMessage) => void | Promise<void>): () => void;
 }
 
@@ -51,7 +53,14 @@ export interface RunJob {
 }
 
 export type RunNotification =
-  | { type: "report"; runId: string; agent: string; eventId: string; content: string }
+  | {
+      type: "report";
+      runId: string;
+      agent: string;
+      eventId: string;
+      content: string;
+      needsReply: boolean;
+    }
   | {
       type: "terminal";
       runId: string;
@@ -166,7 +175,9 @@ export function createRunManager(options: RunManagerOptions): RunManager {
 
   const notify = (
     run: InternalRun,
-    notification: { type: "report"; content: string } | { type: "terminal"; state: RunState },
+    notification:
+      | { type: "report"; content: string; needsReply: boolean }
+      | { type: "terminal"; state: RunState },
   ): void => {
     if (
       run.notificationSuppressed ||
@@ -257,7 +268,7 @@ export function createRunManager(options: RunManagerOptions): RunManager {
     const context: RunContext = {
       runId: run.id,
       signal: run.controller.signal,
-      report: async (content) => {
+      report: async (content, { needsReply = false } = {}) => {
         if (
           run.terminal ||
           run.reports.length >= maxReportsPerRun ||
@@ -265,7 +276,7 @@ export function createRunManager(options: RunManagerOptions): RunManager {
         )
           return false;
         run.reports.push(content);
-        notify(run, { type: "report", content });
+        notify(run, { type: "report", content, needsReply });
         return true;
       },
       registerControl: (handler) => {

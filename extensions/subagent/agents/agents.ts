@@ -33,6 +33,10 @@ export interface AgentConfig {
   name: string;
   description: string;
   tools?: string[];
+  /** Tools removed from the child's set. */
+  excludeTools?: string[];
+  /** Skills the child loads. An empty list loads none; undefined keeps Pi's discovery. */
+  skills?: string[];
   model?: string;
   thinking?: SubagentThinkingLevel;
   configError?: string;
@@ -45,6 +49,15 @@ export interface AgentConfig {
 export interface AgentDiscoveryResult {
   agents: AgentConfig[];
   projectAgentsDir: string | null;
+}
+
+/** Split a comma-separated frontmatter value. An empty string gives an empty list. */
+function parseNameList(value: unknown): string[] | undefined {
+  if (typeof value !== "string") return undefined;
+  return value
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
 }
 
 function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig[] {
@@ -91,18 +104,27 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
       .map((t: string) => t.trim())
       .filter(Boolean);
     const thinking = parseSubagentThinkingLevel(frontmatter.thinking);
-    const configError =
+    const configErrors = [
       frontmatter.thinking !== undefined && thinking === undefined
         ? `${fullPath}: thinking must be one of off, minimal, low, medium, high, xhigh, max.`
-        : undefined;
+        : undefined,
+      ...["skills", "exclude_tools"].map((field) => {
+        const value: unknown = frontmatter[field];
+        return value === undefined || value === null || typeof value === "string"
+          ? undefined
+          : `${fullPath}: ${field} must be a comma-separated string.`;
+      }),
+    ].filter((error) => error !== undefined);
 
     agents.push({
       name: frontmatter.name,
       description: frontmatter.description,
       tools: tools && tools.length > 0 ? tools : undefined,
+      excludeTools: parseNameList(frontmatter.exclude_tools),
+      skills: parseNameList(frontmatter.skills),
       model: frontmatter.model,
       thinking,
-      configError,
+      configError: configErrors.length > 0 ? configErrors.join("; ") : undefined,
       subagentType: frontmatter.subagent_type,
       systemPrompt: body,
       source,

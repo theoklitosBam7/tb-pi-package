@@ -4,6 +4,7 @@ import {
   formatCancelReport,
   formatLaunchReport,
   formatMissingRunCard,
+  formatReportNotification,
   formatRunState,
   formatSendReport,
   formatStatusCard,
@@ -197,6 +198,21 @@ describe("reportBody", () => {
     );
   });
 
+  it.each([
+    [true, true],
+    [false, false],
+  ])("asks for a reply only when the report needs one: %s", (needsReply, asksForReply) => {
+    const text = formatReportNotification({
+      agent: "scout",
+      runId: COMPLETED_RUN_ID,
+      content: "Which parser should I map?",
+      needsReply,
+    });
+    expect(text.includes("agent_send")).toBe(asksForReply);
+    expect(text).toContain(COMPLETED_RUN_ID);
+    expect(reportBody(text)).toBe("Which parser should I map?");
+  });
+
   it("leaves text without a notification header unchanged", () => {
     expect(reportBody("Body text")).toBe("Body text");
   });
@@ -387,6 +403,36 @@ describe("formatTerminalReport", () => {
     expect(text).toContain("Artifact  " + ARTIFACT_PATH);
     expect(text).toContain("13 turns");
     expect(text).toContain("Other runs: 3 active, 11 completed");
+  });
+
+  it("includes a completed report and points to the artifact when it is too long", () => {
+    const otherRuns = { active: 0, completed: 0, failed: 0 };
+    const run = toRunSummary(completedRun());
+
+    expect(formatTerminalReport({ run, otherRuns, report: "All checks pass." })).toContain(
+      "<subagent_report>\nAll checks pass.\n</subagent_report>",
+    );
+
+    const long = formatTerminalReport({ run, otherRuns, report: "x".repeat(16_001) });
+    expect(long).not.toContain("xxx");
+    expect(long).toContain("Read the artifact before continuing.");
+    expect(long).toContain("Documentation phase 7 is complete.");
+  });
+
+  it("names the model only when the run inherited it from the parent", () => {
+    const otherRuns = { active: 0, completed: 0, failed: 0 };
+    const report = (value: Record<string, unknown>) =>
+      formatTerminalReport({
+        run: toRunSummary(
+          completedRun({ state: { kind: "completed", result: { status: "completed", value } } }),
+        ),
+        otherRuns,
+      });
+
+    expect(report({ model: "openai/gpt-5", modelInherited: true })).toContain(
+      "openai/gpt-5 (inherited from the parent)",
+    );
+    expect(report({ model: "openai/gpt-5" })).not.toContain("openai/gpt-5");
   });
 
   it("omits the other-run line when the run is the only one", () => {

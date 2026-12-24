@@ -28,7 +28,6 @@ import {
   getFinalOutput,
   getResultOutput,
   getResultStatus,
-  installAbortHandler,
   isCompletedResult,
   type ResultThinking,
   type SingleResult,
@@ -95,6 +94,30 @@ describe("buildSubagentArgs", () => {
   });
 });
 
+describe("buildSubagentArgs context options", () => {
+  const skillFlags = (skillPaths?: string[]) =>
+    buildSubagentArgs({ task: "Review", skillPaths }).slice(4, -1);
+
+  it("limits the child to the selected skills and keeps discovery when none are selected", () => {
+    expect(skillFlags(["/skills/tdd/SKILL.md", "/skills/pdf/SKILL.md"])).toEqual([
+      "--no-skills",
+      "--skill",
+      "/skills/tdd/SKILL.md",
+      "--skill",
+      "/skills/pdf/SKILL.md",
+    ]);
+    expect(skillFlags([])).toEqual(["--no-skills"]);
+    expect(skillFlags(undefined)).toEqual([]);
+  });
+
+  it("passes excluded tools to Pi", () => {
+    expect(
+      buildSubagentArgs({ task: "Review", excludeTools: ["agent", "ask_user"] }).slice(4, -1),
+    ).toEqual(["--exclude-tools", "agent,ask_user"]);
+    expect(buildSubagentArgs({ task: "Review", excludeTools: [] }).slice(4, -1)).toEqual([]);
+  });
+});
+
 describe("getFinalOutput", () => {
   it("returns the text of the last assistant message, ignoring earlier ones and user messages", () => {
     const messages = [user("hi"), assistant("first"), assistant("second")];
@@ -138,6 +161,34 @@ describe("artifact summaries", () => {
     );
   });
 
+  it("includes a completed report and its artifact path", () => {
+    expect(
+      formatSingleSummary({ exitCode: 0 }, "/sessions/run/result.md", "\u001b[31mFinding\u001b[0m"),
+    ).toBe(
+      "Agent completed. Artifact: /sessions/run/result.md\n" +
+        "<subagent_report>\nFinding\n</subagent_report>",
+    );
+  });
+
+  it("points to the artifact when the report is too long or the run failed", () => {
+    const readInstruction = "Read this file before continuing: /sessions/run/result.md";
+    const longSummary = formatSingleSummary(
+      { exitCode: 0, preview: "First finding" },
+      "/sessions/run/result.md",
+      "x".repeat(16_001),
+    );
+    expect(longSummary).toContain(readInstruction);
+    expect(longSummary).toContain("First finding");
+    expect(longSummary).not.toContain("xxx");
+
+    const failedSummary = formatSingleSummary(
+      { exitCode: 1 },
+      "/sessions/run/result.md",
+      "partial output",
+    );
+    expect(failedSummary).toBe(`Agent failed. ${readInstruction}`);
+  });
+
   it("returns every chain path and marks the last produced artifact as final", () => {
     expect(
       formatChainSummary([
@@ -145,7 +196,7 @@ describe("artifact summaries", () => {
         { outputPath: "/sessions/run/step-2.md", exitCode: 1 },
       ]),
     ).toBe(
-      "Step 1 completed. Read this file before continuing: /sessions/run/step-1.md\n" +
+      "Step 1 completed. Artifact: /sessions/run/step-1.md\n" +
         "Step 2 failed (final). Read this file before continuing: /sessions/run/step-2.md",
     );
   });
@@ -184,7 +235,20 @@ describe("artifact summaries", () => {
 });
 
 describe("formatParallelSummary", () => {
-  it("returns per-task read instructions without embedding subagent output", () => {
+  it("shares one size limit between the reports of a parallel call", () => {
+    const text = formatParallelSummary([
+      { agent: "alpha", exitCode: 0, outputPath: "/run/alpha.md", report: "a".repeat(10_000) },
+      { agent: "beta", exitCode: 0, outputPath: "/run/beta.md", report: "b".repeat(10_000) },
+      { agent: "gamma", exitCode: 0, outputPath: "/run/gamma.md", report: "c".repeat(5_000) },
+    ]);
+
+    expect(text).toContain("a".repeat(10_000));
+    expect(text).not.toContain("bbb");
+    expect(text).toContain("Read this file before continuing: /run/beta.md");
+    expect(text).toContain("c".repeat(5_000));
+  });
+
+  it("returns per-task read instructions when no report is available", () => {
     const text = formatParallelSummary([
       { agent: "alpha", exitCode: 0, outputPath: "/sessions/run/alpha.md" },
       {
@@ -720,6 +784,10 @@ function registerPersistenceTestTools(
   const tools: Record<string, any> = {};
   subagentExtension({
     events: eventBus,
+    getCommands: () => [
+      { name: "tdd", source: "prompt", sourceInfo: { path: "/prompts/tdd.md" } },
+      { name: "skill:tdd", source: "skill", sourceInfo: { path: "/skills/tdd/SKILL.md" } },
+    ],
     getThinkingLevel: () => thinkingLevel,
     on(event: string, handler: () => void) {
       events[event] = handler;
@@ -2193,53 +2261,67 @@ setTimeout(() => process.exit(0), 12000);`,
     10_000,
   );
 
-  it("returns an aborted result when the parent aborts before the watchdog deadline and the child stays open", async () => {
-    vi.useFakeTimers();
-    const project = createPersistenceTestProject(
-      "watchdog-abort-race-",
-      "---\nname: worker\ndescription: Test worker\n---\n",
-    );
-    const child = createPersistenceTestChild();
-    vi.mocked(spawn).mockReturnValue(child as never);
-    const tools = registerPersistenceTestTools();
-    const controller = new AbortController();
-    const abortTimer = setTimeout(() => controller.abort(), 100);
-
-    try {
-      const startedAt = Date.now();
-      const execution = tools.agent.execute(
-        "call-watchdog-abort-race",
-        {
-          agent: "worker",
-          task: "Abort before the idle deadline",
-          agentScope: "project",
-          confirmProjectAgents: false,
-          watchdog: { idleSeconds: 1, toolSeconds: null, taskSeconds: null },
-        },
-        controller.signal,
-        undefined,
-        {
-          cwd: project,
-          hasUI: false,
-          sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
-        },
+  it.each([
+    { childState: "stays open", closes: false, signals: [["SIGTERM"], ["SIGKILL"]] },
+    { childState: "closes after SIGTERM", closes: true, signals: [["SIGTERM"]] },
+  ])(
+    "returns an aborted result when the parent aborts before the watchdog deadline and the child $childState",
+    async ({ closes, signals }) => {
+      vi.useFakeTimers();
+      const project = createPersistenceTestProject(
+        "watchdog-abort-race-",
+        "---\nname: worker\ndescription: Test worker\n---\n",
       );
+      const child = createPersistenceTestChild();
+      child.kill.mockImplementation(() => {
+        if (closes) queueMicrotask(() => child.emit("close", null, "SIGTERM"));
+      });
+      vi.mocked(spawn).mockReturnValue(child as never);
+      const tools = registerPersistenceTestTools();
+      const controller = new AbortController();
+      const abortTimer = setTimeout(() => controller.abort(), 100);
 
-      await vi.advanceTimersByTimeAsync(0);
-      await vi.advanceTimersByTimeAsync(6_100);
-      const result = await execution;
+      try {
+        const startedAt = Date.now();
+        const execution = tools.agent.execute(
+          "call-watchdog-abort-race",
+          {
+            agent: "worker",
+            task: "Abort before the idle deadline",
+            agentScope: "project",
+            confirmProjectAgents: false,
+            watchdog: { idleSeconds: 1, toolSeconds: null, taskSeconds: null },
+          },
+          controller.signal,
+          undefined,
+          {
+            cwd: project,
+            hasUI: false,
+            sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
+          },
+        );
 
-      expect(Date.now() - startedAt).toBeLessThan(8_000);
-      expect(result.details.results[0].stopReason).toBe("aborted");
-      expect(result.details.results[0].termination).toEqual({ kind: "abort", cleanup: "unknown" });
-    } finally {
-      vi.useRealTimers();
-      clearTimeout(abortTimer);
-      vi.mocked(spawn).mockReset();
-      vi.unstubAllEnvs();
-      fs.rmSync(project, { recursive: true, force: true });
-    }
-  }, 9_000);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(6_100);
+        const result = await execution;
+
+        expect(Date.now() - startedAt).toBeLessThan(8_000);
+        expect(result.details.results[0].stopReason).toBe("aborted");
+        expect(result.details.results[0].termination).toEqual({
+          kind: "abort",
+          cleanup: "unknown",
+        });
+        expect(child.kill.mock.calls).toEqual(signals);
+      } finally {
+        vi.useRealTimers();
+        clearTimeout(abortTimer);
+        vi.mocked(spawn).mockReset();
+        vi.unstubAllEnvs();
+        fs.rmSync(project, { recursive: true, force: true });
+      }
+    },
+    9_000,
+  );
 
   it.runIf(process.platform !== "win32")(
     "keeps the timeout result and bounds cleanup when signals fail and abort arrives later",
@@ -3435,6 +3517,168 @@ describe("subagent execution options", () => {
     }
   });
 
+  it.each([
+    ["single", ["Report 1"], []],
+    ["parallel", ["Report 1", "Report 2"], []],
+    ["chain", ["Report 2"], ["Report 1"]],
+  ] as const)("returns completed reports in the %s tool result", async (mode, shown, omitted) => {
+    const project = createPersistenceTestProject(
+      "inline-report-",
+      "---\nname: worker\ndescription: Test worker\n---\n",
+    );
+    let runs = 0;
+    vi.mocked(spawn).mockImplementation(() => {
+      const child = createPersistenceTestChild();
+      const text = `Report ${++runs}`;
+      queueMicrotask(() => {
+        emitPersistenceTestMessage(child, {
+          role: "assistant",
+          content: [{ type: "text", text }],
+          api: "test-api",
+          provider: "test-provider",
+          model: "test-model",
+          stopReason: "stop",
+          timestamp: 1,
+        });
+        child.emit("close", 0, null);
+      });
+      return child as never;
+    });
+    const items = [
+      { agent: "worker", task: "First" },
+      { agent: "worker", task: "Second" },
+    ];
+    const request =
+      mode === "single" ? items[0] : { [mode === "parallel" ? "tasks" : "chain"]: items };
+
+    try {
+      const result = await registerPersistenceTestTools().agent.execute(
+        "inline-report",
+        { ...request, agentScope: "project", confirmProjectAgents: false },
+        undefined,
+        undefined,
+        {
+          cwd: project,
+          hasUI: false,
+          sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
+        },
+      );
+      const text = result.content[0].text;
+      for (const report of shown) {
+        expect(text).toContain(`<subagent_report>\n${report}\n</subagent_report>`);
+      }
+      for (const report of omitted) expect(text).not.toContain(report);
+      expect(text).not.toContain("Read this file before continuing");
+    } finally {
+      vi.mocked(spawn).mockReset();
+      vi.unstubAllEnvs();
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["no model of its own", "", undefined, true],
+    ["a frontmatter model", "model: frontmatter/model\n", undefined, false],
+    ["the same frontmatter model as the parent", "model: openai/gpt-5\n", undefined, false],
+    ["an explicit inherit request", "", "inherit", false],
+  ])(
+    "reports an inherited parent model for %s: %s",
+    async (_case, frontmatter, model, inherited) => {
+      const project = createPersistenceTestProject(
+        "inherited-model-",
+        `---\nname: worker\ndescription: Test worker\n${frontmatter}---\n`,
+      );
+      const child = createPersistenceTestChild();
+      vi.mocked(spawn).mockReturnValue(child as never);
+      const tools = registerPersistenceTestTools();
+
+      try {
+        const execution = tools.agent.execute(
+          "inherited-model",
+          {
+            agent: "worker",
+            task: "Review",
+            ...(model ? { model } : {}),
+            agentScope: "project",
+            confirmProjectAgents: false,
+          },
+          undefined,
+          undefined,
+          {
+            cwd: project,
+            hasUI: false,
+            model: { provider: "openai", id: "gpt-5" },
+            sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
+          },
+        );
+        await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+        child.emit("close", 0, null);
+        const result = await execution;
+
+        const notice = "Model: openai/gpt-5 (inherited from the parent)";
+        const artifact = fs.readFileSync(result.details.results[0].outputPath, "utf8");
+        const card = tools.agent
+          .renderResult(
+            result,
+            { expanded: false, isPartial: false },
+            { bold: (text: string) => text, fg: (_color: string, text: string) => text },
+            {},
+          )
+          .render(200)
+          .join("\n");
+        expect(result.content[0].text.includes(notice)).toBe(inherited);
+        expect(artifact.includes(notice)).toBe(inherited);
+        expect(card.includes("openai/gpt-5 (inherited from the parent)")).toBe(inherited);
+      } finally {
+        vi.mocked(spawn).mockReset();
+        vi.unstubAllEnvs();
+        fs.rmSync(project, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("says when the model's token limit cut off the report", async () => {
+    const project = createPersistenceTestProject(
+      "cut-off-report-",
+      "---\nname: worker\ndescription: Test worker\n---\n",
+    );
+    const child = createPersistenceTestChild();
+    vi.mocked(spawn).mockReturnValue(child as never);
+
+    try {
+      const execution = registerPersistenceTestTools().agent.execute(
+        "cut-off-report",
+        { agent: "worker", task: "Review", agentScope: "project", confirmProjectAgents: false },
+        undefined,
+        undefined,
+        {
+          cwd: project,
+          hasUI: false,
+          sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
+        },
+      );
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+      emitPersistenceTestMessage(child, {
+        role: "assistant",
+        content: [{ type: "text", text: "Unfinished" }],
+        api: "test-api",
+        provider: "test-provider",
+        model: "test-model",
+        stopReason: "length",
+        timestamp: 1,
+      });
+      child.emit("close", 0, null);
+      const result = await execution;
+
+      expect(result.content[0].text).toContain("Unfinished");
+      expect(result.content[0].text).toContain("stopped at the model's output token limit");
+    } finally {
+      vi.mocked(spawn).mockReset();
+      vi.unstubAllEnvs();
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it("uses explicit parent model and thinking instead of scout settings", async () => {
     const project = createPersistenceTestProject(
       "explicit-inherit-",
@@ -3634,6 +3878,78 @@ describe("subagent execution options", () => {
     fs.rmSync(project, { recursive: true, force: true });
     vi.mocked(spawn).mockReset();
   });
+
+  it("launches the child with the loaded skill an agent names", async () => {
+    const project = createPersistenceTestProject(
+      "agent-skills-",
+      "---\nname: worker\ndescription: Test worker\nskills: tdd\nexclude_tools: agent\n---\n",
+    );
+    const child = createPersistenceTestChild();
+    vi.mocked(spawn).mockReturnValue(child as never);
+
+    try {
+      const execution = registerPersistenceTestTools().agent.execute(
+        "agent-skills",
+        { agent: "worker", task: "Review", agentScope: "project", confirmProjectAgents: false },
+        undefined,
+        undefined,
+        {
+          cwd: project,
+          hasUI: false,
+          sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
+        },
+      );
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+      child.emit("close", 0, null);
+      await execution;
+
+      const args = vi.mocked(spawn).mock.calls[0]?.[1]?.join(" ");
+      expect(args).toContain("--exclude-tools agent --no-skills --skill /skills/tdd/SKILL.md");
+    } finally {
+      vi.mocked(spawn).mockReset();
+      vi.unstubAllEnvs();
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])(
+    "rejects an agent whose skill is not loaded before spawning (async: %s)",
+    async (async) => {
+      const project = createPersistenceTestProject(
+        "missing-skill-",
+        "---\nname: worker\ndescription: Test worker\nskills: tdd, missing\n---\n",
+      );
+      try {
+        const result = await registerPersistenceTestTools().agent.execute(
+          "missing-skill",
+          {
+            async,
+            agent: "worker",
+            task: "Review",
+            agentScope: "project",
+            confirmProjectAgents: false,
+          },
+          undefined,
+          undefined,
+          {
+            cwd: project,
+            hasUI: false,
+            sessionManager: { getSessionFile: () => path.join(project, "session.jsonl") },
+          },
+        );
+        const failure = async ? result.content[0].text : result.details.results[0].stderr;
+        expect(result.isError).toBe(true);
+        expect(failure).toBe(
+          'Agent "worker" names skills that this session has not loaded: missing.',
+        );
+        expect(spawn).not.toHaveBeenCalled();
+      } finally {
+        vi.mocked(spawn).mockReset();
+        vi.unstubAllEnvs();
+        fs.rmSync(project, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("rejects an agent with invalid thinking frontmatter before spawning", async () => {
     const project = createPersistenceTestProject(
@@ -4362,66 +4678,6 @@ describe("nested usage persistence", () => {
     expect(result.details?.results[0].model).toBe("test/fallback");
     fs.rmSync(project, { recursive: true, force: true });
     vi.mocked(spawn).mockReset();
-  });
-});
-
-describe("installAbortHandler", () => {
-  it("escalates from SIGTERM to SIGKILL when the child has not closed", () => {
-    vi.useFakeTimers();
-    try {
-      const controller = new AbortController();
-      const signals: NodeJS.Signals[] = [];
-      let closed = false;
-      const cleanup = installAbortHandler({
-        signal: controller.signal,
-        process: {
-          kill(signal: NodeJS.Signals) {
-            signals.push(signal);
-            return true;
-          },
-        },
-        isClosed: () => closed,
-        timeoutMs: 5000,
-      });
-
-      controller.abort();
-      expect(signals).toEqual(["SIGTERM"]);
-      vi.advanceTimersByTime(4999);
-      expect(signals).toEqual(["SIGTERM"]);
-      vi.advanceTimersByTime(1);
-      expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
-      cleanup();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("does not escalate after the child closes", () => {
-    vi.useFakeTimers();
-    try {
-      const controller = new AbortController();
-      const signals: NodeJS.Signals[] = [];
-      let closed = false;
-      const cleanup = installAbortHandler({
-        signal: controller.signal,
-        process: {
-          kill(signal: NodeJS.Signals) {
-            signals.push(signal);
-            return true;
-          },
-        },
-        isClosed: () => closed,
-        timeoutMs: 5000,
-      });
-
-      controller.abort();
-      closed = true;
-      vi.advanceTimersByTime(5000);
-      expect(signals).toEqual(["SIGTERM"]);
-      cleanup();
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });
 

@@ -13,7 +13,8 @@ const eventPath = path.join(
   isChild ? "child-events.jsonl" : "parent-events.jsonl",
 );
 const marker = (name) => path.join(fixtureDirectory, name);
-const reportMarkers = ["rpc-report-one", "rpc-report-two", "rpc-report-three"];
+const reportMarkers = ["rpc-report-quiet", "rpc-report-one", "rpc-report-two", "rpc-report-three"];
+const reportThatNeedsReply = "rpc-report-one";
 const finalReplyMarker = "parent-saw-all-subagent-notifications";
 
 function record(event) {
@@ -85,7 +86,10 @@ async function runChildTurn(stream, model, turn, options) {
           type: "toolCall",
           id: `report-${turn}`,
           name: "report_to_parent",
-          arguments: { message: report },
+          arguments: {
+            message: report,
+            ...(report === reportThatNeedsReply ? { needsReply: true } : {}),
+          },
         },
       ],
       "toolUse",
@@ -93,7 +97,7 @@ async function runChildTurn(stream, model, turn, options) {
     return;
   }
 
-  if (turn === 4) {
+  if (turn === reportMarkers.length + 1) {
     record({ kind: "child_waiting_for_finish" });
     const released = await waitForMarker(marker("release-child-finish"), {
       signal: options?.signal,
@@ -189,7 +193,7 @@ export default function registerFixtureProvider(pi) {
                   arguments: {
                     async: true,
                     agent: "worker",
-                    task: "Send three reports, then finish.",
+                    task: "Send every report, then finish.",
                     agentScope: "project",
                     confirmProjectAgents: false,
                     model: "fixture/fixture-model",
@@ -221,16 +225,6 @@ export default function registerFixtureProvider(pi) {
               stream,
               model,
               [{ type: "toolCall", id: "hold-parent-again", name: "parent_work", arguments: {} }],
-              "toolUse",
-            );
-            return;
-          }
-
-          if (parentTurns === 5) {
-            finish(
-              stream,
-              model,
-              [{ type: "toolCall", id: "check-child-status", name: "agent_status", arguments: {} }],
               "toolUse",
             );
             return;

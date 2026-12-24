@@ -4,37 +4,13 @@ import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import type { UsageTotals, UsageTotalsWithTurns } from "../lib/usage.js";
+import {
+  formatInheritedModel,
+  formatInlineReport,
+  MAX_INLINE_REPORT_CHARS,
+  sanitizeText,
+} from "./presentation.js";
 import { getSubagentThinkingLabel, type SubagentThinkingLevel } from "./agents/agents.js";
-
-interface AbortableProcess {
-  kill(signal: NodeJS.Signals): boolean;
-}
-
-export function installAbortHandler(options: {
-  signal: AbortSignal;
-  process: AbortableProcess;
-  isClosed: () => boolean;
-  timeoutMs?: number;
-  onAbort?: () => void;
-}): () => void {
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  const timeoutMs = options.timeoutMs ?? 5000;
-  const abort = () => {
-    options.onAbort?.();
-    options.process.kill("SIGTERM");
-    timeout = setTimeout(() => {
-      if (!options.isClosed()) options.process.kill("SIGKILL");
-    }, timeoutMs);
-  };
-
-  if (options.signal.aborted) abort();
-  else options.signal.addEventListener("abort", abort, { once: true });
-
-  return () => {
-    if (timeout !== undefined) clearTimeout(timeout);
-    options.signal.removeEventListener("abort", abort);
-  };
-}
 
 export interface UsageStats extends UsageTotalsWithTurns {
   contextTokens: number;
@@ -88,6 +64,8 @@ interface SingleResultData {
   descendantUsage?: UsageTotals;
   descendantRuns?: number;
   model?: string;
+  /** True when the run used the parent model because nothing else selected a model. */
+  modelInherited?: boolean;
   modelProvenance?: ModelProvenance;
   systemPromptOverridden?: boolean;
   stopReason?: string;
@@ -220,6 +198,12 @@ function getToolCallDisplayItems(messages: Message[]): ResultDisplayItem[] {
   return items;
 }
 
+export function formatModelLabel(
+  result: Pick<SingleResult, "model" | "modelInherited">,
+): string | undefined {
+  return result.model && result.modelInherited ? formatInheritedModel(result.model) : result.model;
+}
+
 export function getFinalOutput(messages: Message[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
@@ -234,42 +218,80 @@ export function getFinalOutput(messages: Message[]): string {
   return "";
 }
 
-export interface ParallelSummaryItem {
+type SummaryResult = Pick<
+  SingleResult,
+  "exitCode" | "stopReason" | "termination" | "preview" | "model" | "modelInherited"
+>;
+
+export interface ParallelSummaryItem extends SummaryResult {
   agent: string;
   outputPath: string;
-  exitCode: number;
-  stopReason?: string;
-  termination?: SubagentTermination;
+  report?: string;
 }
 
 function cleanupSummary(termination?: SubagentTermination): string {
   return termination?.kind === "abort" ? " Cleanup: unknown." : "";
 }
 
-export function formatSingleSummary(
-  result: Pick<SingleResult, "exitCode" | "stopReason" | "termination">,
-  outputPath: string,
-): string {
-  return `Agent ${getResultSummaryStatus(result)}.${cleanupSummary(result.termination)} Read this file before continuing: ${outputPath}`;
+function inheritedModelSummary(result: SummaryResult): string {
+  return result.modelInherited ? ` Model: ${formatModelLabel(result)}.` : "";
 }
 
+function formatCompletedReport(
+  result: SummaryResult,
+  report: string | undefined,
+  maxChars = MAX_INLINE_REPORT_CHARS,
+): string | undefined {
+  if (report === undefined || getResultStatus(result) !== "completed") return undefined;
+  return formatInlineReport(report, maxChars);
+}
+
+function formatReportOrPath(
+  result: SummaryResult,
+  outputPath: string,
+  inlineReport: string | undefined,
+): string {
+  if (inlineReport) return `Artifact: ${outputPath}\n${inlineReport}`;
+  const readInstruction = `Read this file before continuing: ${outputPath}`;
+  if (!result.preview || getResultStatus(result) !== "completed") return readInstruction;
+  return `${readInstruction}\nPreview: ${sanitizeText(result.preview)}`;
+}
+
+export function formatSingleSummary(
+  result: SummaryResult,
+  outputPath: string,
+  report?: string,
+): string {
+  const inlineReport = formatCompletedReport(result, report);
+  const reportOrPath = formatReportOrPath(result, outputPath, inlineReport);
+  return `Agent ${getResultSummaryStatus(result)}.${cleanupSummary(result.termination)}${inheritedModelSummary(result)} ${reportOrPath}`;
+}
+
+/** Only the last step can include its report. Earlier output already went to the next step. */
 export function formatChainSummary(
-  results: Array<Pick<SingleResult, "outputPath" | "exitCode" | "stopReason" | "termination">>,
+  results: Array<SummaryResult & Pick<SingleResult, "outputPath">>,
+  finalReport?: string,
 ): string {
   return results
     .map((result, index) => {
-      const status = getResultSummaryStatus(result);
-      const marker = index === results.length - 1 ? " (final)" : "";
-      return `Step ${index + 1} ${status}${marker}.${cleanupSummary(result.termination)} Read this file before continuing: ${result.outputPath}`;
+      const isFinal = index === results.length - 1;
+      const reportOrPath = isFinal
+        ? formatReportOrPath(result, result.outputPath!, formatCompletedReport(result, finalReport))
+        : `Artifact: ${result.outputPath}`;
+      const marker = isFinal ? " (final)" : "";
+      return `Step ${index + 1} ${getResultSummaryStatus(result)}${marker}.${cleanupSummary(result.termination)}${inheritedModelSummary(result)} ${reportOrPath}`;
     })
     .join("\n");
 }
 
 export function formatParallelSummary(results: ParallelSummaryItem[]): string {
   const successCount = results.filter((result) => getResultStatus(result) === "completed").length;
+  let remainingChars = MAX_INLINE_REPORT_CHARS;
   const lines = results.map((result) => {
-    const status = getResultSummaryStatus(result);
-    return `[${result.agent}] ${status}.${cleanupSummary(result.termination)} Read this file before continuing: ${result.outputPath}`;
+    const inlineReport = formatCompletedReport(result, result.report, remainingChars);
+    remainingChars -= inlineReport?.length ?? 0;
+    const reportOrPath = formatReportOrPath(result, result.outputPath, inlineReport);
+    return `[${result.agent}] ${getResultSummaryStatus(result)}.${cleanupSummary(result.termination)}${inheritedModelSummary(result)} ${reportOrPath}`;
   });
   return `Parallel: ${successCount}/${results.length} succeeded\n\n${lines.join("\n")}`;
 }
@@ -344,6 +366,7 @@ function getFailureDiagnostics(result: Pick<SingleResult, "errorMessage" | "stde
   };
 }
 
+/** Write the artifact, move the result to its stored form, and return the text for the parent. */
 export async function writeResultArtifact(options: {
   result: SingleResult;
   outputPath: string;
@@ -358,7 +381,7 @@ export async function writeResultArtifact(options: {
   const markdown = formatArtifactMarkdown({
     agent: result.agent,
     status,
-    model: result.model,
+    model: formatModelLabel(result),
     modelProvenance: result.modelProvenance,
     thinkingLabel: formatResultThinking(result),
     exitCode: result.exitCode,
@@ -393,5 +416,8 @@ export async function writeResultArtifact(options: {
     .filter(Boolean)
     .join("\n\n");
   result.preview = buildPreview(finalOutput || diagnosticText);
-  return finalOutput || diagnosticText || "(no output)";
+  const report = finalOutput || diagnosticText || "(no output)";
+  return result.stopReason === "length"
+    ? `${report}\n\n[The report stopped at the model's output token limit.]`
+    : report;
 }
