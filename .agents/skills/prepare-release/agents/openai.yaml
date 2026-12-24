@@ -1,6 +1,6 @@
 interface:
   display_name: "Prepare Release"
-  short_description: "Prepare a release pull request"
+  short_description: "Prepare or publish a release"
   default_prompt: "Use $prepare-release to prepare a release branch and pull request."
 
 policy:
